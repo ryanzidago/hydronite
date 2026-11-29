@@ -2,6 +2,8 @@ defmodule Hydronite.TransactionalIsolationTest do
   # async: false because it commits real transactions outside the SQL sandbox
   use Hydronite.DataCase, async: false, sandbox: false
 
+  import ExUnit.CaptureLog
+
   alias Hydronite.Outbox
   alias Hydronite.Query
   alias Hydronite.Test.Item
@@ -392,41 +394,46 @@ defmodule Hydronite.TransactionalIsolationTest do
   end
 
   test "default savepoint: false taints the enclosing transaction and rolls back on nested error" do
-    {:error, %DBConnection.ConnectionError{message: "transaction rolling back"}} =
-      Hydronite.transact(
-        TestRepo,
-        fn ->
-          TestRepo.insert!(%Item{name: "outer_before_error"})
+    log =
+      capture_log(fn ->
+        {:error, %DBConnection.ConnectionError{message: "transaction rolling back"}} =
+          Hydronite.transact(
+            TestRepo,
+            fn ->
+              TestRepo.insert!(%Item{name: "outer_before_error"})
 
-          {:error, :nested_abort} =
-            Hydronite.transact(
-              TestRepo,
-              fn ->
-                TestRepo.insert!(%Item{name: "nested_wrote"})
-                {:error, :nested_abort}
-              end,
-              meta: %{step: "nested"}
-            )
+              {:error, :nested_abort} =
+                Hydronite.transact(
+                  TestRepo,
+                  fn ->
+                    TestRepo.insert!(%Item{name: "nested_wrote"})
+                    {:error, :nested_abort}
+                  end,
+                  meta: %{step: "nested"}
+                )
 
-          {:ok, :ignored_by_db_connection}
-        end,
-        meta: %{step: "outer"}
-      )
+              {:ok, :ignored_by_db_connection}
+            end,
+            meta: %{step: "outer"}
+          )
 
-    assert_raise DBConnection.ConnectionError, ~r/transaction rolling back/, fn ->
-      Hydronite.transact(
-        TestRepo,
-        fn ->
-          Hydronite.transact(TestRepo, fn -> {:error, :nested_abort} end)
-          TestRepo.insert!(%Item{name: "unreachable"})
-          {:ok, :unreachable}
-        end,
-        meta: %{step: "outer_fail_on_write"}
-      )
-    end
+        assert_raise DBConnection.ConnectionError, ~r/transaction rolling back/, fn ->
+          Hydronite.transact(
+            TestRepo,
+            fn ->
+              Hydronite.transact(TestRepo, fn -> {:error, :nested_abort} end)
+              TestRepo.insert!(%Item{name: "unreachable"})
+              {:ok, :unreachable}
+            end,
+            meta: %{step: "outer_fail_on_write"}
+          )
+        end
 
-    assert Enum.empty?(TestRepo.all(Query.transactions()))
-    assert Enum.empty?(TestRepo.all(from(i in Item, as: :item)))
+        assert Enum.empty?(TestRepo.all(Query.transactions()))
+        assert Enum.empty?(TestRepo.all(from(i in Item, as: :item)))
+      end)
+
+    assert log =~ "transaction rolling back"
   end
 
   test "outbox_queue blocks behind open lower-xact transactions and releases full trees once committed" do
