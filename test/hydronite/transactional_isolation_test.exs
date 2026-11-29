@@ -1,0 +1,330 @@
+defmodule Hydronite.TransactionalIsolationTest do
+  # async: false because it commits real transactions outside the SQL sandbox
+  use Hydronite.DataCase, async: false, sandbox: false
+
+  alias Hydronite.Query
+  alias Hydronite.Test.Item
+
+  test "rolls back committed inner transactions when the outer transaction later returns {:error, reason}" do
+    {:error, :outer_abort} =
+      Hydronite.transact(
+        TestRepo,
+        fn ->
+          TestRepo.insert!(%Item{name: "outer_item"})
+
+          {:ok, :inner_ok} =
+            Hydronite.transact(
+              TestRepo,
+              fn ->
+                TestRepo.insert!(%Item{name: "inner_item"})
+                {:ok, :inner_ok}
+              end,
+              meta: %{step: "inner"}
+            )
+
+          {:error, :outer_abort}
+        end,
+        meta: %{step: "outer"}
+      )
+
+    assert Enum.empty?(TestRepo.all(Query.transactions()))
+    assert Enum.empty?(TestRepo.all(from(i in Item, as: :item)))
+  end
+
+  test "rolls back committed inner transactions when a plain outer Repo.transact returns {:error, reason}" do
+    {:error, :outer_abort} =
+      TestRepo.transact(fn ->
+        {:ok, _item} =
+          Hydronite.transact(
+            TestRepo,
+            fn -> {:ok, TestRepo.insert!(%Item{name: "aborted"})} end,
+            meta: %{step: "inner_under_plain_tx"}
+          )
+
+        {:error, :outer_abort}
+      end)
+
+    assert Enum.empty?(TestRepo.all(Query.transactions()))
+    assert Enum.empty?(TestRepo.all(from(i in Item, as: :item)))
+  end
+
+  test "concurrent nested transactions on separate connections isolate xact_ids and change attribution" do
+    coordinator = self()
+
+    worker = fn tag ->
+      Hydronite.transact(
+        TestRepo,
+        fn ->
+          TestRepo.insert!(%Item{name: "#{tag}_outer_before"})
+          send(coordinator, {:outer_entered, tag, self()})
+
+          receive do
+            :proceed_inner -> :ok
+          end
+
+          {:ok, :ok} =
+            Hydronite.transact(
+              TestRepo,
+              fn ->
+                TestRepo.insert!(%Item{name: "#{tag}_inner"})
+                {:ok, :ok}
+              end,
+              meta: %{worker: tag, phase: "inner"}
+            )
+
+          TestRepo.insert!(%Item{name: "#{tag}_outer_after"})
+          {:ok, tag}
+        end,
+        meta: %{worker: tag, phase: "outer"}
+      )
+    end
+
+    task_a = Task.async(fn -> worker.("a") end)
+    task_b = Task.async(fn -> worker.("b") end)
+
+    pid_a =
+      receive do
+        {:outer_entered, "a", pid} -> pid
+      end
+
+    pid_b =
+      receive do
+        {:outer_entered, "b", pid} -> pid
+      end
+
+    send(pid_a, :proceed_inner)
+    send(pid_b, :proceed_inner)
+
+    assert {:ok, "a"} = Task.await(task_a)
+    assert {:ok, "b"} = Task.await(task_b)
+
+    roots =
+      Query.roots()
+      |> order_by([transaction: t], asc: t.id)
+      |> TestRepo.all()
+
+    trees =
+      roots
+      |> Enum.map(& &1.id)
+      |> Query.tree(preload: true)
+      |> TestRepo.all()
+      |> Query.nest()
+
+    assert Enum.count(trees) == 2
+
+    tree_by_worker = Map.new(trees, &{&1.meta["worker"], &1})
+    tree_a = Map.fetch!(tree_by_worker, "a")
+    tree_b = Map.fetch!(tree_by_worker, "b")
+
+    refute tree_a.xact_id == tree_b.xact_id
+    assert Enum.map(tree_a.changes, & &1.data["name"]) == ["a_outer_before", "a_outer_after"]
+    assert Enum.map(tree_b.changes, & &1.data["name"]) == ["b_outer_before", "b_outer_after"]
+
+    assert [inner_a] = tree_a.children
+    assert [inner_b] = tree_b.children
+    assert inner_a.xact_id == tree_a.xact_id
+    assert inner_b.xact_id == tree_b.xact_id
+    assert Enum.map(inner_a.changes, & &1.data["name"]) == ["a_inner"]
+    assert Enum.map(inner_b.changes, & &1.data["name"]) == ["b_inner"]
+  end
+
+  test "rejects writes when the active transaction setting points to a row from another database transaction" do
+    {:ok, _item} =
+      Hydronite.transact(
+        TestRepo,
+        fn -> {:ok, TestRepo.insert!(%Item{name: "first"})} end,
+        meta: %{step: "committed_tx"}
+      )
+
+    [committed_tx] = TestRepo.all(Query.transactions())
+
+    error =
+      assert_raise Postgrex.Error, fn ->
+        TestRepo.transact(fn ->
+          TestRepo.query!("SELECT set_config('hydronite.transaction_id', $1, true)", [
+            Integer.to_string(committed_tx.id)
+          ])
+
+          {:ok, TestRepo.insert!(%Item{name: "forged"})}
+        end)
+      end
+
+    assert Exception.message(error) =~ "invalid or stale transaction"
+
+    {:error, :invalid_active_transaction} =
+      TestRepo.transact(fn ->
+        TestRepo.query!("SELECT set_config('hydronite.transaction_id', $1, true)", [
+          Integer.to_string(committed_tx.id)
+        ])
+
+        Hydronite.transact(
+          TestRepo,
+          fn -> {:ok, :unreachable} end,
+          meta: %{step: "nested_on_stale"}
+        )
+      end)
+  end
+
+  test "put_meta/3 returns {:error, :no_active_transaction} when setting points to a stale transaction" do
+    {:ok, _item} =
+      Hydronite.transact(
+        TestRepo,
+        fn -> {:ok, TestRepo.insert!(%Item{name: "first"})} end,
+        meta: %{step: "committed_tx"}
+      )
+
+    [committed_tx] = TestRepo.all(Query.transactions())
+
+    {:ok, result} =
+      TestRepo.transact(fn ->
+        TestRepo.query!("SELECT set_config('hydronite.transaction_id', $1, true)", [
+          Integer.to_string(committed_tx.id)
+        ])
+
+        {:ok, Hydronite.put_meta(TestRepo, %{tamper: true})}
+      end)
+
+    assert result == {:error, :no_active_transaction}
+  end
+
+  test "without_capture/3 works outside any enclosing transaction and restores capture" do
+    inserted =
+      Hydronite.without_capture(TestRepo, fn ->
+        TestRepo.insert!(%Item{name: "top_level_untracked"})
+      end)
+
+    assert inserted.name == "top_level_untracked"
+    assert Enum.empty?(TestRepo.all(Query.transactions()))
+
+    assert_raise Postgrex.Error, fn ->
+      TestRepo.insert!(%Item{name: "must_be_enforced"})
+    end
+  end
+
+  test "12 concurrent mixed commit and abort workers isolate trees, xact_ids, and rollbacks" do
+    worker = fn idx ->
+      if rem(idx, 4) == 0 do
+        {:error, {:aborted_worker, idx}} =
+          Hydronite.transact(
+            TestRepo,
+            fn ->
+              TestRepo.insert!(%Item{name: "w#{idx}_leaked_outer"})
+
+              Hydronite.transact(
+                TestRepo,
+                fn ->
+                  TestRepo.insert!(%Item{name: "w#{idx}_leaked_inner"})
+                  Hydronite.put_meta(TestRepo, %{aborted: true})
+                  {:ok, :inner_ok}
+                end,
+                meta: %{worker: idx, step: "inner"}
+              )
+
+              {:error, {:aborted_worker, idx}}
+            end,
+            meta: %{worker: idx, step: "outer"}
+          )
+
+        {:aborted, idx}
+      else
+        {:ok, :committed} =
+          Hydronite.transact(
+            TestRepo,
+            fn ->
+              TestRepo.insert!(%Item{name: "w#{idx}_outer"})
+
+              Hydronite.transact(
+                TestRepo,
+                fn -> {:ok, :pruned} end,
+                meta: %{worker: idx, step: "pruned"},
+                empty: :prune
+              )
+
+              {:error, :inner_fail} =
+                Hydronite.transact(
+                  TestRepo,
+                  fn ->
+                    TestRepo.insert!(%Item{name: "w#{idx}_inner_rolled_back"})
+                    {:error, :inner_fail}
+                  end,
+                  meta: %{worker: idx, step: "inner_abort"}
+                )
+
+              Hydronite.transact(
+                TestRepo,
+                fn ->
+                  TestRepo.insert!(%Item{name: "w#{idx}_inner_ok"})
+                  {:ok, :done}
+                end,
+                meta: %{worker: idx, step: "inner_commit"}
+              )
+
+              Hydronite.put_meta(TestRepo, %{finished: true})
+              {:ok, :committed}
+            end,
+            meta: %{worker: idx, step: "outer"}
+          )
+
+        {:committed, idx}
+      end
+    end
+
+    outcomes =
+      1..12
+      |> Enum.map(&Task.async(fn -> worker.(&1) end))
+      |> Task.await_many(30_000)
+
+    committed_ids = for {:committed, idx} <- outcomes, do: idx
+    assert Enum.count(committed_ids) == 9
+
+    roots =
+      Query.roots()
+      |> order_by([transaction: t], asc: t.id)
+      |> TestRepo.all()
+
+    trees =
+      roots
+      |> Enum.map(& &1.id)
+      |> Query.tree(preload: true)
+      |> TestRepo.all()
+      |> Query.nest()
+
+    assert Enum.count(trees) == 9
+    assert Enum.count(Enum.uniq(Enum.map(trees, & &1.xact_id))) == 9
+
+    Enum.each(trees, fn tree ->
+      idx = tree.meta["worker"]
+      refute rem(idx, 4) == 0
+      assert tree.meta["finished"] == true
+      assert Enum.map(tree.changes, & &1.data["name"]) == ["w#{idx}_outer"]
+      assert [inner] = tree.children
+      assert inner.xact_id == tree.xact_id
+      assert Enum.map(inner.changes, & &1.data["name"]) == ["w#{idx}_inner_ok"]
+    end)
+
+    persisted_names =
+      from(i in Item, as: :item)
+      |> select([item: i], i.name)
+      |> TestRepo.all()
+
+    refute Enum.any?(persisted_names, &String.contains?(&1, "leaked"))
+    refute Enum.any?(persisted_names, &String.contains?(&1, "rolled_back"))
+    assert Enum.count(persisted_names) == 18
+  end
+
+  test "outermost transact/3 rolls back and raises ArgumentError on invalid return value" do
+    assert_raise ArgumentError, ~r/expected to return \{:ok, _\} or \{:error, _\}/, fn ->
+      Hydronite.transact(
+        TestRepo,
+        fn ->
+          TestRepo.insert!(%Item{name: "bad_outer_return"})
+          :not_a_tuple
+        end,
+        meta: %{step: "bad_outer"}
+      )
+    end
+
+    assert Enum.empty?(TestRepo.all(Query.transactions()))
+    assert Enum.empty?(TestRepo.all(from(i in Item, as: :item)))
+  end
+end

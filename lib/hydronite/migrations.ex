@@ -1,0 +1,535 @@
+defmodule Hydronite.Migrations do
+  @moduledoc """
+  Installs, removes, and configures Hydronite's PostgreSQL schema and triggers in
+  Ecto migrations.
+
+  Owns the `transactions`, `changes`, and `triggers` tables, their indexes, and
+  the row capture trigger function. Does not own host-app columns, row-level
+  security policies, or database role grants.
+  """
+
+  use Ecto.Migration
+
+  alias Hydronite.Prefix
+
+  @type prefix :: Hydronite.prefix()
+  @type table_name :: atom() | String.t()
+
+  @type up_option :: {:prefix, prefix()}
+  @type down_option :: {:prefix, prefix()} | {:drop_schema, boolean()}
+
+  @type trigger_config_key ::
+          :primary_key_columns
+          | :excluded_columns
+          | :filtered_columns
+          | :store_changed_from
+          | :mode
+
+  @type trigger_option ::
+          {:prefix, prefix()}
+          | {:table_prefix, String.t()}
+          | {:primary_key_columns, list(String.t())}
+          | {:excluded_columns, list(String.t())}
+          | {:filtered_columns, list(String.t())}
+          | {:store_changed_from, boolean()}
+          | {:mode, :capture | :ignore}
+
+  @type trigger_target_option :: {:prefix, prefix()} | {:table_prefix, String.t()}
+
+  @doc """
+  Creates Hydronite's schema, tables, indexes (including foreign-key indexes), and
+  trigger functions. Uses `timestamptz` for timestamps.
+  """
+  @spec up(opts :: list(up_option())) :: :ok
+  def up(opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+
+    execute("CREATE SCHEMA IF NOT EXISTS \"#{prefix}\"")
+    execute("CREATE TYPE \"#{prefix}\".change_op AS ENUM('insert', 'update', 'delete')")
+    execute("CREATE TYPE \"#{prefix}\".trigger_mode AS ENUM('capture', 'ignore')")
+
+    create_transactions_table(prefix)
+    create_changes_table(prefix)
+    create_triggers_table(prefix)
+    create_helper_functions(prefix)
+    create_set_transaction_defaults_trigger(prefix)
+    create_capture_changes_procedure(prefix)
+
+    :ok
+  end
+
+  @doc """
+  Drops Hydronite's tables, functions, and (unless `drop_schema: false`) schema.
+  Call after dropping all table triggers.
+  """
+  @spec down(opts :: list(down_option())) :: :ok
+  def down(opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+    drop_schema = Keyword.get(opts, :drop_schema, true)
+
+    execute("DROP FUNCTION IF EXISTS \"#{prefix}\".capture_changes()")
+    execute("DROP TABLE IF EXISTS \"#{prefix}\".triggers")
+    execute("DROP TYPE IF EXISTS \"#{prefix}\".trigger_mode")
+    execute("DROP TABLE IF EXISTS \"#{prefix}\".changes")
+    execute("DROP TYPE IF EXISTS \"#{prefix}\".change_op")
+    execute("DROP TABLE IF EXISTS \"#{prefix}\".transactions")
+    execute("DROP FUNCTION IF EXISTS \"#{prefix}\".set_transaction_defaults()")
+    execute("DROP FUNCTION IF EXISTS \"#{prefix}\".jsonb_redact_keys(JSONB, VARCHAR[])")
+
+    if drop_schema do
+      execute("DROP SCHEMA IF EXISTS \"#{prefix}\"")
+    end
+
+    :ok
+  end
+
+  @doc """
+  Installs an immediate `AFTER INSERT OR UPDATE OR DELETE` capture trigger on
+  `table` and registers its configuration (`store_changed_from: true`,
+  `primary_key_columns: ["id"]`, `mode: :capture` by default).
+  """
+  @spec create_trigger(table :: table_name(), opts :: list(trigger_option())) :: :ok
+  def create_trigger(table, opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+    table_prefix = Prefix.require_valid_ident(Keyword.get(opts, :table_prefix, "public"))
+    table_name = Prefix.require_valid_ident(table)
+    pk_cols = require_string_list(Keyword.get(opts, :primary_key_columns, ["id"]))
+    excluded_cols = require_string_list(Keyword.get(opts, :excluded_columns, []))
+    filtered_cols = require_string_list(Keyword.get(opts, :filtered_columns, []))
+    store_changed_from = require_boolean(Keyword.get(opts, :store_changed_from, true))
+    mode = require_trigger_mode(Keyword.get(opts, :mode, :capture))
+
+    run_migration_query(
+      """
+      INSERT INTO "#{prefix}".triggers (
+        table_prefix,
+        table_name,
+        primary_key_columns,
+        excluded_columns,
+        filtered_columns,
+        store_changed_from,
+        mode
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7::"#{prefix}".trigger_mode)
+      """,
+      [
+        table_prefix,
+        table_name,
+        pk_cols,
+        excluded_cols,
+        filtered_cols,
+        store_changed_from,
+        mode
+      ]
+    )
+
+    execute("""
+    CREATE TRIGGER "#{prefix}_capture_trigger"
+    AFTER INSERT OR UPDATE OR DELETE
+    ON "#{table_prefix}"."#{table_name}"
+    FOR EACH ROW
+    EXECUTE FUNCTION "#{prefix}".capture_changes()
+    """)
+
+    :ok
+  end
+
+  @doc "Removes the capture trigger and its configuration row for `table`."
+  @spec drop_trigger(table :: table_name(), opts :: list(trigger_target_option())) :: :ok
+  def drop_trigger(table, opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+    table_prefix = Prefix.require_valid_ident(Keyword.get(opts, :table_prefix, "public"))
+    table_name = Prefix.require_valid_ident(table)
+
+    execute(
+      ~s|DROP TRIGGER IF EXISTS "#{prefix}_capture_trigger" ON "#{table_prefix}"."#{table_name}"|
+    )
+
+    run_migration_query(
+      "DELETE FROM \"#{prefix}\".triggers WHERE table_prefix = $1 AND table_name = $2",
+      [table_prefix, table_name]
+    )
+
+    :ok
+  end
+
+  @doc "Updates one configuration field for an existing table trigger."
+  @spec put_trigger_config(
+          table :: table_name(),
+          key :: trigger_config_key(),
+          value :: term(),
+          opts :: list(trigger_target_option())
+        ) :: :ok
+  def put_trigger_config(table, key, value, opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+    table_prefix = Prefix.require_valid_ident(Keyword.get(opts, :table_prefix, "public"))
+    table_name = Prefix.require_valid_ident(table)
+    config = encode_trigger_config(prefix, key, value)
+
+    execute(fn ->
+      sql = """
+      UPDATE "#{prefix}".triggers
+      SET #{config.column} = $1#{config.cast}, updated_at = now()
+      WHERE table_prefix = $2 AND table_name = $3
+      """
+
+      case repo().query(sql, [config.value, table_prefix, table_name]) do
+        {:ok, %{num_rows: 1}} ->
+          nil
+
+        {:ok, %{num_rows: 0}} ->
+          raise_argument_error(
+            "no trigger record for #{table_prefix}.#{table_name} in #{prefix}.triggers"
+          )
+
+        {:error, error} ->
+          raise_migration_error(error)
+      end
+    end)
+
+    :ok
+  end
+
+  defp run_migration_query(sql, params) do
+    execute(fn ->
+      case repo().query(sql, params) do
+        {:ok, _result} -> nil
+        {:error, error} -> raise_migration_error(error)
+      end
+    end)
+  end
+
+  defp create_transactions_table(prefix) do
+    execute("""
+    CREATE TABLE "#{prefix}".transactions (
+      id BIGSERIAL PRIMARY KEY,
+      parent_id BIGINT NULL REFERENCES "#{prefix}".transactions(id) ON DELETE CASCADE,
+      root_id BIGINT NOT NULL REFERENCES "#{prefix}".transactions(id) ON DELETE CASCADE,
+      depth INTEGER NOT NULL DEFAULT 0,
+      xact_id xid8 NOT NULL DEFAULT pg_current_xact_id(),
+      meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+      inserted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      CONSTRAINT transactions_tree_consistency CHECK (
+        (parent_id IS NULL AND depth = 0 AND root_id = id) OR
+        (parent_id IS NOT NULL AND depth > 0 AND root_id <> id)
+      )
+    )
+    """)
+
+    execute("CREATE INDEX transactions_parent_id_index ON \"#{prefix}\".transactions (parent_id)")
+
+    execute(
+      "CREATE INDEX transactions_root_id_id_index ON \"#{prefix}\".transactions (root_id, id)"
+    )
+
+    execute(
+      "CREATE INDEX transactions_inserted_at_index ON \"#{prefix}\".transactions (inserted_at)"
+    )
+  end
+
+  defp create_changes_table(prefix) do
+    execute("""
+    CREATE TABLE "#{prefix}".changes (
+      id BIGSERIAL PRIMARY KEY,
+      transaction_id BIGINT NOT NULL REFERENCES "#{prefix}".transactions(id) ON DELETE CASCADE,
+      xact_id xid8 NOT NULL,
+      op "#{prefix}".change_op NOT NULL,
+      table_prefix VARCHAR NOT NULL,
+      table_name VARCHAR NOT NULL,
+      table_pk VARCHAR[] NULL,
+      data JSONB NOT NULL,
+      changed VARCHAR[] NOT NULL DEFAULT '{}',
+      changed_from JSONB NULL
+    )
+    """)
+
+    execute("CREATE INDEX changes_transaction_id_index ON \"#{prefix}\".changes (transaction_id)")
+
+    execute(
+      "CREATE INDEX changes_table_record_index ON \"#{prefix}\".changes (table_prefix, table_name, table_pk)"
+    )
+  end
+
+  defp create_triggers_table(prefix) do
+    execute("""
+    CREATE TABLE "#{prefix}".triggers (
+      id BIGSERIAL PRIMARY KEY,
+      table_prefix VARCHAR NOT NULL,
+      table_name VARCHAR NOT NULL,
+      primary_key_columns VARCHAR[] NOT NULL DEFAULT ARRAY['id']::varchar[],
+      excluded_columns VARCHAR[] NOT NULL DEFAULT '{}'::varchar[],
+      filtered_columns VARCHAR[] NOT NULL DEFAULT '{}'::varchar[],
+      store_changed_from BOOLEAN NOT NULL DEFAULT TRUE,
+      mode "#{prefix}".trigger_mode NOT NULL DEFAULT 'capture',
+      inserted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """)
+
+    execute("""
+    CREATE UNIQUE INDEX triggers_table_index
+    ON "#{prefix}".triggers (table_prefix, table_name)
+    INCLUDE (primary_key_columns, excluded_columns, filtered_columns, store_changed_from, mode)
+    """)
+  end
+
+  defp create_helper_functions(prefix) do
+    execute("""
+    CREATE OR REPLACE FUNCTION "#{prefix}".jsonb_redact_keys(source JSONB, keys VARCHAR[])
+    RETURNS JSONB AS
+    $body$
+    DECLARE
+      col_name VARCHAR;
+      result JSONB := source;
+    BEGIN
+      FOREACH col_name IN ARRAY keys LOOP
+        IF result ? col_name THEN
+          result := jsonb_set(result, ARRAY[col_name], to_jsonb('[FILTERED]'::text));
+        END IF;
+      END LOOP;
+
+      RETURN result;
+    END;
+    $body$
+    LANGUAGE plpgsql IMMUTABLE;
+    """)
+  end
+
+  defp create_set_transaction_defaults_trigger(prefix) do
+    execute("""
+    CREATE OR REPLACE FUNCTION "#{prefix}".set_transaction_defaults() RETURNS TRIGGER AS
+    $body$
+    DECLARE
+      parent_row RECORD;
+    BEGIN
+      NEW.id := COALESCE(NEW.id, nextval('"#{prefix}".transactions_id_seq'));
+      NEW.xact_id := COALESCE(NEW.xact_id, pg_current_xact_id());
+
+      IF NEW.parent_id IS NULL THEN
+        NEW.root_id := NEW.id;
+        NEW.depth := 0;
+      ELSE
+        SELECT root_id, depth
+        INTO parent_row
+        FROM "#{prefix}".transactions
+        WHERE id = NEW.parent_id;
+
+        IF NOT FOUND THEN
+          RAISE '(hydronite) parent transaction % does not exist in #{prefix}.transactions',
+            NEW.parent_id USING ERRCODE = 'foreign_key_violation';
+        END IF;
+
+        NEW.root_id := parent_row.root_id;
+        NEW.depth := parent_row.depth + 1;
+      END IF;
+
+      RETURN NEW;
+    END;
+    $body$
+    LANGUAGE plpgsql;
+    """)
+
+    execute("""
+    CREATE TRIGGER set_transaction_defaults_trigger
+    BEFORE INSERT
+    ON "#{prefix}".transactions
+    FOR EACH ROW
+    EXECUTE FUNCTION "#{prefix}".set_transaction_defaults()
+    """)
+  end
+
+  defp create_capture_changes_procedure(prefix) do
+    execute("""
+    CREATE OR REPLACE FUNCTION "#{prefix}".capture_changes() RETURNS TRIGGER AS
+    $body$
+    DECLARE
+      trigger_row RECORD;
+      change_row "#{prefix}".changes;
+      pk_source RECORD;
+      pk_col VARCHAR;
+      pk_col_val VARCHAR;
+      active_tx_text TEXT;
+      active_tx_id BIGINT;
+    BEGIN
+      WITH settings AS (
+        SELECT NULLIF(current_setting('#{prefix}.override_mode', TRUE), '')::TEXT AS override_mode
+      )
+      SELECT
+        primary_key_columns,
+        excluded_columns,
+        filtered_columns,
+        CASE
+          WHEN settings.override_mode = 'override' AND mode = 'ignore' THEN 'capture'
+          WHEN settings.override_mode = 'override' AND mode = 'capture' THEN 'ignore'
+          ELSE COALESCE(settings.override_mode, mode::text)
+        END AS mode,
+        store_changed_from
+      INTO trigger_row
+      FROM "#{prefix}".triggers
+      JOIN settings ON TRUE
+      WHERE table_prefix = TG_TABLE_SCHEMA AND table_name = TG_TABLE_NAME;
+
+      IF trigger_row IS NULL THEN
+        RAISE '(hydronite) % on table %.% has no trigger record in #{prefix}.triggers',
+          TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'no_data_found';
+      END IF;
+
+      IF trigger_row.mode = 'ignore' THEN
+        RETURN NULL;
+      END IF;
+
+      active_tx_text := NULLIF(current_setting('#{prefix}.transaction_id', TRUE), '');
+
+      IF active_tx_text IS NULL THEN
+        RAISE '(hydronite) % on table %.% without active transaction in #{prefix}.transactions',
+          TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'foreign_key_violation';
+      END IF;
+
+      BEGIN
+        active_tx_id := active_tx_text::BIGINT;
+      EXCEPTION WHEN invalid_text_representation THEN
+        RAISE '(hydronite) % on table %.% with invalid active transaction % in #{prefix}.transactions',
+          TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME, active_tx_text
+          USING ERRCODE = 'foreign_key_violation';
+      END;
+
+      IF NOT EXISTS (
+        SELECT 1
+        FROM "#{prefix}".transactions
+        WHERE id = active_tx_id AND xact_id = pg_current_xact_id()
+      ) THEN
+        RAISE '(hydronite) % on table %.% with invalid or stale transaction % in #{prefix}.transactions',
+          TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME, active_tx_id
+          USING ERRCODE = 'foreign_key_violation';
+      END IF;
+
+      change_row := ROW(
+        nextval('"#{prefix}".changes_id_seq'),
+        active_tx_id,
+        pg_current_xact_id(),
+        LOWER(TG_OP::TEXT)::"#{prefix}".change_op,
+        TG_TABLE_SCHEMA::TEXT,
+        TG_TABLE_NAME::TEXT,
+        NULL,
+        NULL,
+        '{}',
+        NULL
+      );
+
+      IF trigger_row.primary_key_columns != '{}' THEN
+        IF TG_OP IN ('INSERT', 'UPDATE') THEN
+          pk_source := NEW;
+        ELSIF TG_OP = 'DELETE' THEN
+          pk_source := OLD;
+        END IF;
+
+        change_row.table_pk := '{}';
+        FOREACH pk_col IN ARRAY trigger_row.primary_key_columns LOOP
+          EXECUTE 'SELECT $1.' || quote_ident(pk_col) || '::TEXT' USING pk_source INTO pk_col_val;
+          change_row.table_pk := change_row.table_pk || pk_col_val;
+        END LOOP;
+      END IF;
+
+      IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        SELECT to_jsonb(NEW.*) - trigger_row.excluded_columns
+        INTO change_row.data;
+      ELSIF TG_OP = 'DELETE' THEN
+        SELECT to_jsonb(OLD.*) - trigger_row.excluded_columns
+        INTO change_row.data;
+      END IF;
+
+      IF TG_OP = 'UPDATE' THEN
+        SELECT COALESCE(jsonb_object_agg(before.key, before.value), '{}'::jsonb)
+        FROM jsonb_each(to_jsonb(OLD.*) - trigger_row.excluded_columns) AS before
+        WHERE (change_row.data -> before.key) IS DISTINCT FROM before.value
+        INTO change_row.changed_from;
+
+        SELECT ARRAY(SELECT k FROM jsonb_object_keys(change_row.changed_from) AS k ORDER BY k)
+        INTO change_row.changed;
+
+        IF change_row.changed = '{}' THEN
+          RETURN NULL;
+        END IF;
+
+        IF trigger_row.store_changed_from IS FALSE THEN
+          change_row.changed_from := NULL;
+        END IF;
+      END IF;
+
+      SELECT "#{prefix}".jsonb_redact_keys(change_row.data, trigger_row.filtered_columns)
+      INTO change_row.data;
+
+      IF change_row.changed_from IS NOT NULL THEN
+        SELECT "#{prefix}".jsonb_redact_keys(change_row.changed_from, trigger_row.filtered_columns)
+        INTO change_row.changed_from;
+      END IF;
+
+      INSERT INTO "#{prefix}".changes VALUES (change_row.*);
+
+      RETURN NULL;
+    END;
+    $body$
+    LANGUAGE plpgsql;
+    """)
+  end
+
+  defp encode_trigger_config(_prefix, key, value)
+       when key in [:primary_key_columns, :excluded_columns, :filtered_columns] do
+    %{column: Atom.to_string(key), cast: "::varchar[]", value: require_string_list(value)}
+  end
+
+  defp encode_trigger_config(_prefix, :store_changed_from, value) do
+    %{column: "store_changed_from", cast: "::boolean", value: require_boolean(value)}
+  end
+
+  defp encode_trigger_config(prefix, :mode, value) do
+    %{
+      column: "mode",
+      cast: "::\"#{prefix}\".trigger_mode",
+      value: require_trigger_mode(value)
+    }
+  end
+
+  defp encode_trigger_config(_prefix, key, _value) do
+    raise_argument_error("unknown trigger config key: #{inspect(key)}")
+  end
+
+  defp require_string_list(list) when is_list(list) do
+    if Enum.all?(list, &is_binary/1) do
+      list
+    else
+      raise_argument_error("expected a list of strings, got: #{inspect(list)}")
+    end
+  end
+
+  defp require_string_list(other) do
+    raise_argument_error("expected a list of strings, got: #{inspect(other)}")
+  end
+
+  defp require_boolean(value) when is_boolean(value), do: value
+
+  defp require_boolean(other) do
+    raise_argument_error("expected a boolean, got: #{inspect(other)}")
+  end
+
+  defp require_trigger_mode(:capture), do: "capture"
+  defp require_trigger_mode(:ignore), do: "ignore"
+
+  defp require_trigger_mode(other) do
+    raise_argument_error("expected :capture or :ignore, got: #{inspect(other)}")
+  end
+
+  @spec raise_argument_error(message :: String.t()) :: no_return()
+  defp raise_argument_error(message) do
+    # credo:reason Invalid migration trigger options are developer configuration mistakes.
+    # credo:disable-for-next-line Bylaw.Credo.Check.Elixir.NoRaise
+    raise ArgumentError, message
+  end
+
+  @spec raise_migration_error(error :: Exception.t()) :: no_return()
+  defp raise_migration_error(error) do
+    # credo:reason Database migration errors must abort the running migration.
+    # credo:disable-for-next-line Bylaw.Credo.Check.Elixir.NoRaise
+    raise error
+  end
+end
