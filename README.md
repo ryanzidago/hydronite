@@ -2,7 +2,7 @@
 
 Nested-transaction PostgreSQL audit trails for Elixir and Ecto.
 
-Hydronite records every `INSERT`, `UPDATE`, and `DELETE` on covered tables via PostgreSQL triggers and ties each change to an explicit audited transaction (`Hydronite.Transaction`). Calls to `Hydronite.transact/3` nest inside Ecto transactions and savepoints: each nested call keeps its own metadata, points to its `parent_id` and `root_id`, and rolls back cleanly if its savepoint fails.
+Hydronite records every `INSERT`, `UPDATE`, and `DELETE` on covered tables through PostgreSQL triggers and ties each change to an explicit audited transaction (`Hydronite.Transaction`). Calls to `Hydronite.transact/3` nest inside Ecto transactions with zero PostgreSQL savepoints by default (avoiding Postgres's 64-subtransaction overflow limit): each nested call keeps its own metadata, links to its `parent_id` and `root_id`, and opts into partial rollback with `savepoint: true` when needed.
 
 ## Installation
 
@@ -16,17 +16,27 @@ def deps do
 end
 ```
 
-Then run `Hydronite.Migrations.up/1` and `Hydronite.Migrations.create_trigger/2` in an Ecto migration:
+Run `Hydronite.Migrations.up/1` and install triggers on the tables you want to audit:
 
 ```elixir
-def up do
-  Hydronite.Migrations.up()
-  Hydronite.Migrations.create_trigger(:orders)
-end
+defmodule MyApp.Repo.Migrations.InstallHydronite do
+  use Ecto.Migration
 
-def down do
-  Hydronite.Migrations.drop_trigger(:orders)
-  Hydronite.Migrations.down()
+  def up do
+    Hydronite.Migrations.up()
+
+    for table <- [:orders, :refunds, :products, :loyalty_accounts] do
+      Hydronite.Migrations.create_trigger(table)
+    end
+  end
+
+  def down do
+    for table <- [:loyalty_accounts, :products, :refunds, :orders] do
+      Hydronite.Migrations.drop_trigger(table)
+    end
+
+    Hydronite.Migrations.down()
+  end
 end
 ```
 
@@ -41,25 +51,17 @@ config :hydronite, default_prefix: "audit_log"
 
 You can also pass `prefix: "audit_log"` per call to override the configured default.
 
-## Usage
+### Add a helper on your Repo
 
-Wrap database writes in `Hydronite.transact/3` (shaped like `Ecto.Repo.transact/2`):
-
-```elixir
-Hydronite.transact(MyApp.Repo, fn ->
-  # Writes here belong to the outer audited transaction.
-  Hydronite.transact(MyApp.Repo, fn ->
-    # Writes here belong to the nested transaction with parent_id = outer.id.
-    {:ok, :applied}
-  end, meta: %{action: "apply_voucher", code: "WELCOME"})
-end, meta: %{actor: %{type: "user", id: user.id}, action: "checkout"})
-```
-
-Or define a thin wrapper on your `Repo`:
+Wrapping `Hydronite.transact/3` on your `Repo` gives your application a single entry point shaped like `Ecto.Repo.transact/2`:
 
 ```elixir
 defmodule MyApp.Repo do
-  use Ecto.Repo, otp_app: :my_app, adapter: Ecto.Adapters.Postgres
+  use Ecto.Repo,
+    otp_app: :my_app,
+    adapter: Ecto.Adapters.Postgres
+
+  # ...
 
   @doc "Runs `fun` inside an audited Hydronite transaction."
   @spec audit_transact((-> {:ok, result} | {:error, reason}), list(Hydronite.transact_option())) ::
@@ -68,12 +70,163 @@ defmodule MyApp.Repo do
   def audit_transact(fun, opts \\ []) do
     Hydronite.transact(__MODULE__, fun, opts)
   end
+
+  # ...
 end
 ```
 
-Read nested transaction trees or record history with `Hydronite.Query`:
+## Example: refunding an order
+
+Suppose support agent Maya Chen (`usr_42`) refunds order `#1042` because the parcel arrived damaged.
+
+Refunding an order writes directly to `orders` and `refunds`, then triggers two side effects in other modules: returning the items to stock and revoking the loyalty points earned on the order. `Inventory.restock/1` and `Loyalty.revoke_points/1` each wrap their own writes in `Repo.audit_transact/2` because warehouse staff and admins also call them directly.
 
 ```elixir
+defmodule MyApp.Orders do
+  alias MyApp.Inventory
+  alias MyApp.Loyalty
+  alias MyApp.Order
+  alias MyApp.Refund
+  alias MyApp.Repo
+
+  def refund(order, actor, reason) do
+    Repo.audit_transact(
+      fn ->
+        with {:ok, order} <- Repo.update(Order.mark_refunded(order)),
+             {:ok, refund} <- Repo.insert(Refund.new(order, reason)),
+             {:ok, _product} <- Inventory.restock(order),
+             {:ok, _account} <- Loyalty.revoke_points(order) do
+          {:ok, %{order: order, refund: refund}}
+        end
+      end,
+      meta: %{
+        actor: %{type: "user", id: actor.id, name: actor.name},
+        action: "refund_order",
+        reason: reason
+      }
+    )
+  end
+end
+
+defmodule MyApp.Inventory do
+  alias MyApp.Product
+  alias MyApp.Repo
+
+  def restock(order) do
+    Repo.audit_transact(
+      fn -> Repo.update(Product.add_stock(order.product_id, order.quantity)) end,
+      meta: %{action: "restock_items", warehouse: "berlin"}
+    )
+  end
+end
+
+defmodule MyApp.Loyalty do
+  alias MyApp.LoyaltyAccount
+  alias MyApp.Repo
+
+  def revoke_points(order) do
+    Repo.audit_transact(
+      fn -> Repo.update(LoyaltyAccount.deduct_points(order.customer_id, order.points_earned)) end,
+      meta: %{action: "revoke_points", delta: -order.points_earned}
+    )
+  end
+end
+```
+
+Calling `MyApp.Orders.refund(order, %{id: "usr_42", name: "Maya Chen"}, "damaged_in_transit")` runs everything in a single PostgreSQL transaction (`xact_id = 84219`).
+
+### What gets recorded
+
+#### `hydronite.transactions`
+
+| `id` | `parent_id` | `root_id` | `depth` | `xact_id` | `meta` |
+| --- | --- | --- | --- | --- | --- |
+| `101` | `NULL` | `101` | `0` | `84219` | `{"actor": {"type": "user", "id": "usr_42", "name": "Maya Chen"}, "action": "refund_order", "reason": "damaged_in_transit"}` |
+| `102` | `101` | `101` | `1` | `84219` | `{"action": "restock_items", "warehouse": "berlin"}` |
+| `103` | `101` | `101` | `1` | `84219` | `{"action": "revoke_points", "delta": -45}` |
+
+#### `hydronite.changes`
+
+| `id` | `transaction_id` | `op` | `table_name` | `table_pk` | `changed` | `changed_from` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `501` | `101` | `update` | `orders` | `{"1042"}` | `{"status"}` | `{"status": "paid"}` |
+| `502` | `101` | `insert` | `refunds` | `{"88"}` | `{}` | `NULL` |
+| `503` | `102` | `update` | `products` | `{"7"}` | `{"stock"}` | `{"stock": 12}` |
+| `504` | `103` | `update` | `loyalty_accounts` | `{"19"}` | `{"points"}` | `{"points": 350}` |
+
+Each `hydronite.changes` row also stores the full row snapshot in `data` (post-write for `insert`/`update`, pre-delete for `delete`), `table_prefix`, and `xact_id`. Passing `savepoint: true` on a nested call wraps it in a PostgreSQL savepoint so returning `{:error, reason}` rolls back only that subtree while keeping the outer transaction intact.
+
+Together, those rows form one transaction tree:
+
+```text
+#101 refund_order (depth: 0, actor: Maya Chen)
+├── UPDATE orders/1042            status: "paid" -> "refunded"
+├── INSERT refunds/88
+├── #102 restock_items (depth: 1, warehouse: "berlin")
+│   └── UPDATE products/7         stock: 12 -> 14
+└── #103 revoke_points (depth: 1, delta: -45)
+    └── UPDATE loyalty_accounts/19  points: 350 -> 305
+```
+
+## Querying history
+
+Use `Hydronite.Query` to load top-level activity feeds, nested transaction trees, or the full change history of a single record:
+
+```elixir
+# Paginate top-level actions, then load their full nested trees with changes.
 roots = MyApp.Repo.all(Hydronite.Query.roots())
-tree = roots |> Enum.map(& &1.id) |> Hydronite.Query.tree(preload: true) |> MyApp.Repo.all() |> Hydronite.Query.nest()
+
+trees =
+  roots
+  |> Enum.map(& &1.id)
+  |> Hydronite.Query.tree(preload: true)
+  |> MyApp.Repo.all()
+  |> Hydronite.Query.nest()
+```
+
+`Hydronite.Query.nest/1` returns root `%Hydronite.Transaction{}` structs with each scope's own `changes` and recursive `children` ordered by `id`:
+
+```elixir
+[
+  %Hydronite.Transaction{
+    id: 101,
+    parent_id: nil,
+    root_id: 101,
+    depth: 0,
+    xact_id: 84219,
+    meta: %{"action" => "refund_order", "actor" => %{"id" => "usr_42", ...}, "reason" => "damaged_in_transit"},
+    changes: [
+      %Hydronite.Change{id: 501, op: :update, table_name: "orders", table_pk: ["1042"], changed: ["status"], changed_from: %{"status" => "paid"}, ...},
+      %Hydronite.Change{id: 502, op: :insert, table_name: "refunds", table_pk: ["88"], ...}
+    ],
+    children: [
+      %Hydronite.Transaction{
+        id: 102,
+        parent_id: 101,
+        root_id: 101,
+        depth: 1,
+        meta: %{"action" => "restock_items", "warehouse" => "berlin"},
+        changes: [%Hydronite.Change{id: 503, op: :update, table_name: "products", table_pk: ["7"], ...}],
+        children: []
+      },
+      %Hydronite.Transaction{
+        id: 103,
+        parent_id: 101,
+        root_id: 101,
+        depth: 1,
+        meta: %{"action" => "revoke_points", "delta" => -45},
+        changes: [%Hydronite.Change{id: 504, op: :update, table_name: "loyalty_accounts", table_pk: ["19"], ...}],
+        children: []
+      }
+    ]
+  }
+]
+```
+
+```elixir
+# Read every recorded change for one order, with each change's exact transaction.
+order_history =
+  order
+  |> Hydronite.Query.changes(preload: true)
+  |> MyApp.Repo.all()
 ```
