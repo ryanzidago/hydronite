@@ -58,8 +58,16 @@ end, meta: %{actor: %{type: "user", id: user.id}, action: "checkout"})
 Or define a thin wrapper on your `Repo`:
 
 ```elixir
-def audit_transact(fun, opts \\ []) do
-  Hydronite.transact(__MODULE__, fun, opts)
+defmodule MyApp.Repo do
+  use Ecto.Repo, otp_app: :my_app, adapter: Ecto.Adapters.Postgres
+
+  @doc "Runs `fun` inside an audited Hydronite transaction."
+  @spec audit_transact((-> {:ok, result} | {:error, reason}), list(Hydronite.transact_option())) ::
+          {:ok, result} | {:error, reason}
+        when result: term(), reason: term()
+  def audit_transact(fun, opts \\ []) do
+    Hydronite.transact(__MODULE__, fun, opts)
+  end
 end
 ```
 
