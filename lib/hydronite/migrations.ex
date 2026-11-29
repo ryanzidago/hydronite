@@ -6,9 +6,11 @@ defmodule Hydronite.Migrations do
   ## Ownership boundary
 
   Hydronite owns the `transactions`, `changes`, `triggers`, and `outboxes`
-  tables, their indexes, and the row capture trigger functions. Host
-  applications own tenant columns (such as `organisation_id`), row-level
-  security policies, and database role grants on those tables.
+  tables, their indexes, and the row capture trigger functions. Both
+  `transactions` and `changes` use explicit column lists on insert, so host
+  applications can add `DEFAULT` or `GENERATED ALWAYS AS (...) STORED` columns
+  (such as `organisation_id`, `inserted_at`, or typed `meta`/`data` extracts),
+  indexes, row-level security policies, and database role grants on either table.
 
   ## Adding or changing an audited table
 
@@ -499,13 +501,16 @@ defmodule Hydronite.Migrations do
     $body$
     DECLARE
       trigger_row RECORD;
-      change_row "#{prefix}".changes;
       pk_col VARCHAR;
       override_mode TEXT;
       active_tx_text TEXT;
       active_tx_id BIGINT;
       raw_jsonb JSONB;
       old_jsonb JSONB;
+      change_table_pk VARCHAR[] := NULL;
+      change_data JSONB;
+      change_changed VARCHAR[] := '{}';
+      change_changed_from JSONB := NULL;
     BEGIN
       override_mode := NULLIF(current_setting('#{prefix}.override_mode', TRUE), '');
 
@@ -557,19 +562,6 @@ defmodule Hydronite.Migrations do
           USING ERRCODE = 'foreign_key_violation';
       END IF;
 
-      change_row := ROW(
-        nextval('"#{prefix}".changes_id_seq'),
-        active_tx_id,
-        pg_current_xact_id(),
-        LOWER(TG_OP::TEXT)::"#{prefix}".change_op,
-        TG_TABLE_SCHEMA::TEXT,
-        TG_TABLE_NAME::TEXT,
-        NULL,
-        NULL,
-        '{}',
-        NULL
-      );
-
       IF TG_OP IN ('INSERT', 'UPDATE') THEN
         raw_jsonb := to_jsonb(NEW.*);
       ELSE
@@ -577,20 +569,20 @@ defmodule Hydronite.Migrations do
       END IF;
 
       IF trigger_row.primary_key_columns != '{}' THEN
-        change_row.table_pk := '{}';
+        change_table_pk := '{}';
         FOREACH pk_col IN ARRAY trigger_row.primary_key_columns LOOP
           IF NOT (raw_jsonb ? pk_col) THEN
             RAISE '(hydronite) primary key column % does not exist on table %.%',
               pk_col, TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'undefined_column';
           END IF;
-          change_row.table_pk := change_row.table_pk || (raw_jsonb ->> pk_col)::VARCHAR;
+          change_table_pk := change_table_pk || (raw_jsonb ->> pk_col)::VARCHAR;
         END LOOP;
       END IF;
 
       IF trigger_row.excluded_columns != '{}' THEN
-        change_row.data := raw_jsonb - trigger_row.excluded_columns;
+        change_data := raw_jsonb - trigger_row.excluded_columns;
       ELSE
-        change_row.data := raw_jsonb;
+        change_data := raw_jsonb;
       END IF;
 
       IF TG_OP = 'UPDATE' THEN
@@ -600,7 +592,7 @@ defmodule Hydronite.Migrations do
           old_jsonb := old_jsonb - trigger_row.excluded_columns;
         END IF;
 
-        IF change_row.data = old_jsonb THEN
+        IF change_data = old_jsonb THEN
           RETURN NULL;
         END IF;
 
@@ -609,30 +601,50 @@ defmodule Hydronite.Migrations do
             array_agg(before.key ORDER BY before.key),
             jsonb_object_agg(before.key, before.value)
           FROM jsonb_each(old_jsonb) AS before
-          WHERE (change_row.data -> before.key) IS DISTINCT FROM before.value
-          INTO change_row.changed, change_row.changed_from;
+          WHERE (change_data -> before.key) IS DISTINCT FROM before.value
+          INTO change_changed, change_changed_from;
         ELSE
           SELECT array_agg(before.key ORDER BY before.key)
           FROM jsonb_each(old_jsonb) AS before
-          WHERE (change_row.data -> before.key) IS DISTINCT FROM before.value
-          INTO change_row.changed;
+          WHERE (change_data -> before.key) IS DISTINCT FROM before.value
+          INTO change_changed;
         END IF;
 
-        IF change_row.changed IS NULL THEN
+        IF change_changed IS NULL THEN
           RETURN NULL;
         END IF;
       END IF;
 
       IF trigger_row.filtered_columns != '{}' THEN
-        change_row.data := "#{prefix}".jsonb_redact_keys(change_row.data, trigger_row.filtered_columns);
+        change_data := "#{prefix}".jsonb_redact_keys(change_data, trigger_row.filtered_columns);
 
-        IF change_row.changed_from IS NOT NULL THEN
-          change_row.changed_from :=
-            "#{prefix}".jsonb_redact_keys(change_row.changed_from, trigger_row.filtered_columns);
+        IF change_changed_from IS NOT NULL THEN
+          change_changed_from :=
+            "#{prefix}".jsonb_redact_keys(change_changed_from, trigger_row.filtered_columns);
         END IF;
       END IF;
 
-      INSERT INTO "#{prefix}".changes VALUES (change_row.*);
+      INSERT INTO "#{prefix}".changes (
+        transaction_id,
+        xact_id,
+        op,
+        table_prefix,
+        table_name,
+        table_pk,
+        data,
+        changed,
+        changed_from
+      ) VALUES (
+        active_tx_id,
+        pg_current_xact_id(),
+        LOWER(TG_OP::TEXT)::"#{prefix}".change_op,
+        TG_TABLE_SCHEMA::TEXT,
+        TG_TABLE_NAME::TEXT,
+        change_table_pk,
+        change_data,
+        change_changed,
+        change_changed_from
+      );
 
       RETURN NULL;
     END;

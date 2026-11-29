@@ -1126,4 +1126,95 @@ defmodule Hydronite.MigrationsTest do
 
     refute exists?
   end
+
+  defmodule CustomColumnsMigration do
+    use Ecto.Migration
+
+    @spec up() :: :ok
+    def up do
+      Hydronite.Migrations.up(prefix: "hydronite_ext")
+
+      execute("""
+      ALTER TABLE "hydronite_ext".transactions
+        ADD COLUMN tenant_key VARCHAR NOT NULL DEFAULT NULLIF(current_setting('app.ext_tenant', true), ''),
+        ADD COLUMN action TEXT GENERATED ALWAYS AS (meta->>'action') STORED
+      """)
+
+      execute("""
+      ALTER TABLE "hydronite_ext".changes
+        ADD COLUMN tenant_key VARCHAR NOT NULL DEFAULT NULLIF(current_setting('app.ext_tenant', true), ''),
+        ADD COLUMN inserted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        ADD COLUMN item_title TEXT GENERATED ALWAYS AS (data->>'title') STORED
+      """)
+
+      execute("""
+      CREATE TABLE public.ext_items (
+        id BIGSERIAL PRIMARY KEY,
+        title VARCHAR NOT NULL
+      )
+      """)
+
+      Hydronite.Migrations.create_trigger(:ext_items, prefix: "hydronite_ext")
+      :ok
+    end
+
+    @spec down() :: :ok
+    def down do
+      Hydronite.Migrations.drop_trigger(:ext_items, prefix: "hydronite_ext")
+      execute("DROP TABLE IF EXISTS public.ext_items")
+      Hydronite.Migrations.down(prefix: "hydronite_ext")
+      :ok
+    end
+  end
+
+  test "supports host-added DEFAULT and GENERATED ALWAYS STORED columns on transactions and changes" do
+    on_exit(fn ->
+      TestRepo.query!("DROP TABLE IF EXISTS public.ext_items")
+      TestRepo.query!("DROP SCHEMA IF EXISTS hydronite_ext CASCADE")
+      TestRepo.query!("DELETE FROM schema_migrations WHERE version >= 20261129000000")
+    end)
+
+    Ecto.Migrator.up(TestRepo, 20_261_129_000_050, CustomColumnsMigration, log: false)
+
+    {:ok, :ext_done} =
+      TestRepo.transact(fn ->
+        TestRepo.query!("SELECT set_config('app.ext_tenant', 'acme', true)")
+
+        Hydronite.transact(
+          TestRepo,
+          fn ->
+            TestRepo.query!("INSERT INTO public.ext_items (title) VALUES ('v1')")
+            TestRepo.query!("UPDATE public.ext_items SET title = 'v2'")
+            TestRepo.query!("DELETE FROM public.ext_items")
+            {:ok, :ext_done}
+          end,
+          meta: %{action: "ext_write"},
+          prefix: "hydronite_ext"
+        )
+      end)
+
+    %{rows: [[tx_tenant, tx_action]]} =
+      TestRepo.query!("SELECT tenant_key, action FROM hydronite_ext.transactions")
+
+    assert tx_tenant == "acme"
+    assert tx_action == "ext_write"
+
+    %{rows: change_rows} =
+      TestRepo.query!(
+        "SELECT op::text, tenant_key, inserted_at IS NOT NULL, item_title FROM hydronite_ext.changes ORDER BY id ASC"
+      )
+
+    assert change_rows == [
+             ["insert", "acme", true, "v1"],
+             ["update", "acme", true, "v2"],
+             ["delete", "acme", true, "v2"]
+           ]
+
+    [tx] =
+      TestRepo.all(Query.transactions(prefix: "hydronite_ext", preload: true), prepare: :unnamed)
+
+    assert Enum.map(tx.changes, & &1.op) == [:insert, :update, :delete]
+
+    Ecto.Migrator.down(TestRepo, 20_261_129_000_050, CustomColumnsMigration, log: false)
+  end
 end
