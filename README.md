@@ -258,30 +258,73 @@ When support agent Maya Chen opens customer `#512`'s billing view, `hydronite.tr
 
 ## Extending tables with bespoke columns
 
-Both `transactions` and `changes` use explicit column lists on insert, so you can add columns directly to either table via migrations—useful for multi-tenant row-level security on `changes`, typed B-tree indexes in PostgreSQL, or flat columns for analytical replicas such as ClickHouse.
+`Hydronite.transact/3` does not accept bespoke column arguments, and Elixir never executes the `INSERT` into `changes`—the PostgreSQL row trigger does. Because both `transactions` and `changes` use explicit column lists on insert, you can add columns directly to either table in your own migrations and populate them inside PostgreSQL via:
 
-Any column added to `transactions` or `changes` must accept `NULL`, declare a `DEFAULT`, or be `GENERATED ALWAYS AS (...) STORED`:
+1. **`GENERATED ALWAYS AS (...) STORED`** derived from Hydronite's own JSONB (`meta` on `transactions`, or `data` on `changes`),
+2. **`DEFAULT`** populated from transaction-local settings (`current_setting(...)`) or built-ins (`now()`), or
+3. **a host `BEFORE INSERT` trigger** for rare cases requiring another table lookup or non-immutable expression.
+
+That makes it straightforward to enforce multi-tenant row-level security on `changes`, add typed B-tree indexes in PostgreSQL, or expose flat columns for analytical replicas such as ClickHouse.
 
 ```sql
--- Populate tenant ownership directly from PostgreSQL transaction-local settings
+-- Ambient tenant ownership on both tables from a transaction-local setting
 ALTER TABLE hydronite.transactions
   ADD COLUMN organisation_id uuid NOT NULL
   DEFAULT NULLIF(current_setting('app.organisation_id', true), '')::uuid;
 
 ALTER TABLE hydronite.changes
   ADD COLUMN organisation_id uuid NOT NULL
-  DEFAULT NULLIF(current_setting('app.organisation_id', true), '')::uuid,
-  ADD COLUMN app_inserted_at timestamptz NOT NULL DEFAULT now();
+  DEFAULT NULLIF(current_setting('app.organisation_id', true), '')::uuid;
 
--- Extract typed columns for PostgreSQL indexes and flat ClickHouse sinks
+-- Per-action actor extracted from meta for indexing and flat analytical sinks
 ALTER TABLE hydronite.transactions
-  ADD COLUMN app_action text GENERATED ALWAYS AS (meta->>'action') STORED;
+  ADD COLUMN app_actor_id text
+  GENERATED ALWAYS AS (meta->'actor'->>'id') STORED;
 
-CREATE INDEX transactions_app_action_inserted_at_index
-  ON hydronite.transactions (app_action, inserted_at);
+CREATE INDEX transactions_organisation_actor_inserted_at_index
+  ON hydronite.transactions (organisation_id, app_actor_id, inserted_at);
 ```
 
-Hydronite reserves unprefixed generic column names for future releases. Namespace bespoke columns (such as `app_action` or `app_inserted_at`, or clear domain identifiers like `organisation_id`) to avoid column-name collisions on future upgrades, or use expression indexes directly on `meta` and `data` when you only need faster PostgreSQL queries.
+### Passing values from Elixir
+
+Your application populates those columns through transaction-local settings and `meta:`:
+
+```elixir
+MyApp.Repo.transact(fn ->
+  MyApp.Repo.query!(
+    "SELECT set_config('app.organisation_id', $1, true)",
+    [organisation.id]
+  )
+
+  MyApp.Orders.refund(order, actor, "damaged_in_transit")
+end)
+```
+
+PostgreSQL fills `organisation_id` on both `transactions` and `changes` via `DEFAULT` (failing closed with `not_null_violation` if `app.organisation_id` is unset), and fills `app_actor_id` (`"usr_42"`) on `transactions` from `meta`—recomputing it automatically if you later call `Hydronite.put_meta/3`. On `changes`, `GENERATED ALWAYS AS (data->>'...') STORED` works the same way whenever the column already lives on the audited business row.
+
+### Querying bespoke columns in Elixir
+
+`Hydronite.Transaction` and `Hydronite.Change` only declare Hydronite's own fields, so filter on bespoke columns with `Ecto.Query.fragment/1`—or define a thin host Ecto schema on `"transactions"` / `"changes"` with `@schema_prefix "hydronite"` if you want those columns hydrated onto structs:
+
+```elixir
+import Ecto.Query
+
+Hydronite.Query.roots(preload: true)
+|> where(
+  [t],
+  fragment(
+    "?.organisation_id = ? AND ?.app_actor_id = ?",
+    t,
+    type(^organisation.id, Ecto.UUID),
+    t,
+    ^actor.id
+  )
+)
+|> order_by([t], desc: t.inserted_at)
+|> MyApp.Repo.all()
+```
+
+Hydronite reserves unprefixed generic column names for future releases. Namespace bespoke columns (such as `app_actor_id`, or clear domain identifiers like `organisation_id`) to avoid column-name collisions on future upgrades, or use expression indexes directly on `meta` and `data` when you only need faster PostgreSQL queries.
 
 ## Acknowledgements & License
 

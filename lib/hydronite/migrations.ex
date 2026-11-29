@@ -12,20 +12,27 @@ defmodule Hydronite.Migrations do
 
   ## Bespoke columns and naming
 
-  Both `transactions` and `changes` use explicit column lists on insert, so host
-  applications can extend either table with custom columns that allow `NULL`,
-  declare a `DEFAULT` (such as a session setting or `now()`), or use
-  `GENERATED ALWAYS AS (...) STORED`. This enables direct row-level security on
-  `changes`, PostgreSQL B-tree indexes over extracted metadata, and flat columns
-  for analytical sinks such as ClickHouse without joining back to
-  `transactions`.
+  `Hydronite.transact/3` takes no bespoke column arguments and `changes` rows are
+  written by the PostgreSQL trigger, so host-added columns receive values inside
+  PostgreSQL rather than as explicit parameters from Elixir. Because both
+  `transactions` and `changes` use explicit column lists on insert, you can
+  extend either table with columns that allow `NULL`, declare a `DEFAULT` (such
+  as a transaction-local `current_setting(...)` or `now()`), use
+  `GENERATED ALWAYS AS (...) STORED` (from `meta` on `transactions` or `data` on
+  `changes`), or are set by a host `BEFORE INSERT` trigger. This enables direct
+  row-level security on `changes`, PostgreSQL B-tree indexes over extracted
+  metadata, and flat columns for analytical sinks such as ClickHouse without
+  joining back to `transactions`.
+
+  `Hydronite.Transaction` and `Hydronite.Change` only declare Hydronite's own
+  fields, so filter bespoke columns with `Ecto.Query.fragment/1` or map them
+  with a host-defined Ecto schema using `@schema_prefix`.
 
   Hydronite reserves unprefixed generic column names for future releases.
-  Namespace bespoke columns (for example `app_action` or `app_inserted_at`, or
-  a clear domain column such as `organisation_id`) so future Hydronite
-  migrations never collide with existing columns. If only PostgreSQL indexing is
-  needed without a physical column, add an expression index on `meta` or
-  `data` instead.
+  Namespace bespoke columns (for example `app_actor_id`, or a clear domain
+  column such as `organisation_id`) so future Hydronite migrations never collide
+  with existing columns. If only PostgreSQL indexing is needed without a
+  physical column, add an expression index on `meta` or `data` instead.
 
   ## Adding or changing an audited table
 
