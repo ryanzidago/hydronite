@@ -513,12 +513,9 @@ defmodule Hydronite do
   end
 
   defp run_in_transaction(repo, prefix, empty_policy, meta, fun) do
-    with {:ok, previous_id} <- active_transaction_id(repo, prefix),
-         {:ok, tx_id} <- insert_transaction(repo, prefix, previous_id, meta),
-         :ok <- set_transaction_id(repo, prefix, Integer.to_string(tx_id)),
+    with {:ok, {tx_id, previous_id}} <- begin_transaction(repo, prefix, meta),
          {:ok, value} <- run_transact_callback(fun),
-         :ok <- maybe_prune_if_empty(repo, prefix, tx_id, empty_policy),
-         :ok <- set_transaction_id(repo, prefix, encode_transaction_id(previous_id)) do
+         :ok <- end_transaction(repo, prefix, tx_id, previous_id, empty_policy == :prune) do
       {:ok, value}
     else
       {:error, reason} -> {:error, reason}
@@ -526,12 +523,9 @@ defmodule Hydronite do
   end
 
   defp run_multi_in_transaction(repo, prefix, empty_policy, meta, multi) do
-    with {:ok, previous_id} <- active_transaction_id(repo, prefix),
-         {:ok, tx_id} <- insert_transaction(repo, prefix, previous_id, meta),
-         :ok <- set_transaction_id(repo, prefix, Integer.to_string(tx_id)),
+    with {:ok, {tx_id, previous_id}} <- begin_transaction(repo, prefix, meta),
          {:ok, values} <- run_multi(repo, multi),
-         :ok <- maybe_prune_if_empty(repo, prefix, tx_id, empty_policy),
-         :ok <- set_transaction_id(repo, prefix, encode_transaction_id(previous_id)) do
+         :ok <- end_transaction(repo, prefix, tx_id, previous_id, empty_policy == :prune) do
       {:ok, values}
     else
       {:error, reason} -> {:error, reason}
@@ -559,11 +553,9 @@ defmodule Hydronite do
   defp run_in_savepoint(repo, prefix, empty_policy, meta, fun) do
     savepoint = "hydronite_sp_#{System.unique_integer([:positive, :monotonic])}"
 
-    with {:ok, previous_id} <- active_transaction_id(repo, prefix),
-         :ok <- exec_query(repo, "SAVEPOINT #{savepoint}", []),
-         {:ok, tx_id} <-
-           insert_transaction_in_savepoint(repo, savepoint, prefix, previous_id, meta),
-         :ok <- set_transaction_id_in_savepoint(repo, savepoint, prefix, tx_id) do
+    with :ok <- exec_query(repo, "SAVEPOINT #{savepoint}", []),
+         {:ok, {tx_id, previous_id}} <-
+           begin_transaction_in_savepoint(repo, savepoint, prefix, meta) do
       result = invoke_in_savepoint(repo, savepoint, fun)
       handle_savepoint_result(repo, savepoint, prefix, empty_policy, previous_id, tx_id, result)
     else
@@ -580,8 +572,7 @@ defmodule Hydronite do
          tx_id,
          {:ok, value}
        ) do
-    with :ok <- maybe_prune_if_empty(repo, prefix, tx_id, empty_policy),
-         :ok <- set_transaction_id(repo, prefix, encode_transaction_id(previous_id)),
+    with :ok <- end_transaction(repo, prefix, tx_id, previous_id, empty_policy == :prune),
          :ok <- exec_query(repo, "RELEASE SAVEPOINT #{savepoint}", []) do
       {:ok, value}
     else
@@ -617,25 +608,14 @@ defmodule Hydronite do
     end
   end
 
-  defp insert_transaction_in_savepoint(repo, savepoint, prefix, previous_id, meta) do
-    case insert_transaction(repo, prefix, previous_id, meta) do
-      {:ok, tx_id} ->
-        {:ok, tx_id}
+  defp begin_transaction_in_savepoint(repo, savepoint, prefix, meta) do
+    case begin_transaction(repo, prefix, meta) do
+      {:ok, ids} ->
+        {:ok, ids}
 
-      {:error, error} ->
+      {:error, reason} ->
         rollback_savepoint(repo, savepoint)
-        {:error, error}
-    end
-  end
-
-  defp set_transaction_id_in_savepoint(repo, savepoint, prefix, tx_id) do
-    case set_transaction_id(repo, prefix, Integer.to_string(tx_id)) do
-      :ok ->
-        :ok
-
-      {:error, error} ->
-        rollback_savepoint(repo, savepoint)
-        {:error, error}
+        {:error, reason}
     end
   end
 
@@ -695,24 +675,20 @@ defmodule Hydronite do
     end
   end
 
-  defp active_transaction_id(repo, prefix) do
-    with {:ok, previous_id} when is_integer(previous_id) <-
-           current_setting_bigint(repo, "#{prefix}.transaction_id"),
-         {:ok, %{rows: [[1]]}} <-
-           repo.query(
-             """
-             SELECT 1
-             FROM "#{prefix}".transactions
-             WHERE id = $1 AND xact_id = pg_current_xact_id()
-             """,
-             [previous_id]
-           ) do
-      {:ok, previous_id}
-    else
-      {:ok, nil} -> {:ok, nil}
-      {:ok, %{rows: []}} -> {:error, :invalid_active_transaction}
+  defp begin_transaction(repo, prefix, meta) do
+    case repo.query(~s|SELECT tx_id, previous_id FROM "#{prefix}".begin_transaction($1)|, [meta]) do
+      {:ok, %{rows: [[nil, nil]]}} -> {:error, :invalid_active_transaction}
+      {:ok, %{rows: [[tx_id, previous_id]]}} -> {:ok, {tx_id, previous_id}}
       {:error, error} -> {:error, error}
     end
+  end
+
+  defp end_transaction(repo, prefix, tx_id, previous_id, prune) do
+    exec_query(
+      repo,
+      ~s|SELECT "#{prefix}".end_transaction($1, $2, $3)|,
+      [tx_id, previous_id, prune]
+    )
   end
 
   defp current_setting_bigint(repo, key) do
@@ -720,42 +696,6 @@ defmodule Hydronite do
       {:ok, %{rows: [[value]]}} -> {:ok, value}
       {:error, error} -> {:error, error}
     end
-  end
-
-  defp insert_transaction(repo, prefix, parent_id, meta) do
-    case repo.query(
-           """
-           INSERT INTO "#{prefix}".transactions (parent_id, meta)
-           VALUES ($1, $2)
-           RETURNING id
-           """,
-           [parent_id, meta]
-         ) do
-      {:ok, %{rows: [[tx_id]]}} -> {:ok, tx_id}
-      {:error, error} -> {:error, error}
-    end
-  end
-
-  defp set_transaction_id(repo, prefix, value) do
-    exec_query(repo, "SELECT set_config($1, $2, true)", ["#{prefix}.transaction_id", value])
-  end
-
-  defp encode_transaction_id(nil), do: ""
-  defp encode_transaction_id(id), do: Integer.to_string(id)
-
-  defp maybe_prune_if_empty(_repo, _prefix, _tx_id, :keep), do: :ok
-
-  defp maybe_prune_if_empty(repo, prefix, tx_id, :prune) do
-    exec_query(
-      repo,
-      """
-      DELETE FROM "#{prefix}".transactions
-      WHERE id = $1
-        AND NOT EXISTS (SELECT 1 FROM "#{prefix}".changes WHERE transaction_id = $1)
-        AND NOT EXISTS (SELECT 1 FROM "#{prefix}".transactions WHERE parent_id = $1)
-      """,
-      [tx_id]
-    )
   end
 
   defp require_meta(meta) when is_map(meta), do: meta

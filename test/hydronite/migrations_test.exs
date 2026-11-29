@@ -281,8 +281,20 @@ defmodule Hydronite.MigrationsTest do
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'default' AND table_name = 'transactions')"
       )
 
+    %{rows: [[helpers_exist?]]} =
+      TestRepo.query!("""
+      SELECT EXISTS (
+        SELECT 1
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'default'
+          AND p.proname IN ('begin_transaction', 'end_transaction')
+      )
+      """)
+
     assert schema_exists?
     refute table_exists?
+    refute helpers_exist?
   end
 
   test "put_trigger_config/4 fails loudly when the target trigger does not exist" do

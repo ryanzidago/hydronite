@@ -699,7 +699,10 @@ defmodule HydroniteTest do
   defmodule FailingRepo do
     @moduledoc false
 
-    @spec configure(in_transaction :: boolean(), query_fun :: (String.t() -> term())) :: :ok
+    @spec configure(
+            in_transaction :: boolean(),
+            query_fun :: (String.t() -> term()) | (String.t(), list() -> term())
+          ) :: :ok
     def configure(in_transaction, query_fun) do
       Process.put({__MODULE__, :in_transaction}, in_transaction)
       Process.put({__MODULE__, :query_fun}, query_fun)
@@ -709,13 +712,27 @@ defmodule HydroniteTest do
     @spec in_transaction?() :: boolean()
     def in_transaction?, do: Process.get({__MODULE__, :in_transaction}, false)
 
-    @spec transact(fun :: (-> term()), opts :: list({:timeout, timeout()})) :: term()
-    def transact(fun, _opts \\ []), do: fun.()
+    @spec transact(
+            fun_or_multi :: (-> term()) | Ecto.Multi.t(),
+            opts :: list({:timeout, timeout()})
+          ) :: term()
+    def transact(fun_or_multi, opts \\ [])
+
+    def transact(%Ecto.Multi{} = multi, _opts) do
+      {:ok, Map.new(Ecto.Multi.to_list(multi), fn {name, _op} -> {name, :ok} end)}
+    end
+
+    def transact(fun, _opts), do: fun.()
 
     @spec query(sql :: String.t(), params :: list()) :: term()
-    def query(sql, _params) do
+    def query(sql, params) do
       query_fun = Process.get({__MODULE__, :query_fun})
-      query_fun.(sql)
+
+      if is_function(query_fun, 2) do
+        query_fun.(sql, params)
+      else
+        query_fun.(sql)
+      end
     end
   end
 
@@ -796,27 +813,8 @@ defmodule HydroniteTest do
 
     FailingRepo.configure(true, fn sql ->
       cond do
-        String.starts_with?(sql, "SELECT NULLIF") -> {:ok, %{rows: [[42]]}}
-        String.starts_with?(sql, "SELECT 1") -> {:error, err}
-      end
-    end)
-
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
-
-    FailingRepo.configure(true, fn sql ->
-      cond do
-        String.starts_with?(sql, "SELECT NULLIF") -> {:ok, %{rows: [[nil]]}}
-        String.starts_with?(sql, "SAVEPOINT") -> {:error, err}
-      end
-    end)
-
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
-
-    FailingRepo.configure(true, fn sql ->
-      cond do
-        String.starts_with?(sql, "SELECT NULLIF") -> {:ok, %{rows: [[nil]]}}
         String.starts_with?(sql, "SAVEPOINT") -> {:ok, %{}}
-        String.starts_with?(sql, "INSERT INTO") -> {:error, err}
+        String.contains?(sql, "begin_transaction") -> {:error, err}
         String.starts_with?(sql, "ROLLBACK TO SAVEPOINT") -> {:ok, %{}}
         String.starts_with?(sql, "RELEASE SAVEPOINT") -> {:ok, %{}}
       end
@@ -826,23 +824,33 @@ defmodule HydroniteTest do
 
     FailingRepo.configure(true, fn sql ->
       cond do
-        String.starts_with?(sql, "SELECT NULLIF") -> {:ok, %{rows: [[nil]]}}
         String.starts_with?(sql, "SAVEPOINT") -> {:ok, %{}}
-        String.starts_with?(sql, "INSERT INTO") -> {:ok, %{rows: [[99]]}}
-        String.starts_with?(sql, "SELECT set_config") -> {:error, err}
+        String.contains?(sql, "begin_transaction") -> {:ok, %{rows: [[nil, nil]]}}
         String.starts_with?(sql, "ROLLBACK TO SAVEPOINT") -> {:ok, %{}}
         String.starts_with?(sql, "RELEASE SAVEPOINT") -> {:ok, %{}}
       end
     end)
 
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) ==
+             {:error, :invalid_active_transaction}
 
     FailingRepo.configure(true, fn sql ->
       cond do
-        String.starts_with?(sql, "SELECT NULLIF") -> {:ok, %{rows: [[nil]]}}
         String.starts_with?(sql, "SAVEPOINT") -> {:ok, %{}}
-        String.starts_with?(sql, "INSERT INTO") -> {:ok, %{rows: [[99]]}}
-        String.starts_with?(sql, "SELECT set_config") -> {:ok, %{}}
+        String.contains?(sql, "begin_transaction") -> {:ok, %{rows: [[99, nil]]}}
+        String.contains?(sql, "end_transaction") -> {:error, err}
+      end
+    end)
+
+    assert_raise SimulatedDbError, "db failure", fn ->
+      Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true)
+    end
+
+    FailingRepo.configure(true, fn sql ->
+      cond do
+        String.starts_with?(sql, "SAVEPOINT") -> {:ok, %{}}
+        String.contains?(sql, "begin_transaction") -> {:ok, %{rows: [[99, nil]]}}
+        String.contains?(sql, "end_transaction") -> {:ok, %{}}
         String.starts_with?(sql, "RELEASE SAVEPOINT") -> {:error, err}
       end
     end)
@@ -853,10 +861,8 @@ defmodule HydroniteTest do
 
     FailingRepo.configure(true, fn sql ->
       cond do
-        String.starts_with?(sql, "SELECT NULLIF") -> {:ok, %{rows: [[nil]]}}
         String.starts_with?(sql, "SAVEPOINT") -> {:ok, %{}}
-        String.starts_with?(sql, "INSERT INTO") -> {:ok, %{rows: [[99]]}}
-        String.starts_with?(sql, "SELECT set_config") -> {:ok, %{}}
+        String.contains?(sql, "begin_transaction") -> {:ok, %{rows: [[99, nil]]}}
         String.starts_with?(sql, "ROLLBACK TO SAVEPOINT") -> {:error, err}
       end
     end)
@@ -864,6 +870,51 @@ defmodule HydroniteTest do
     assert_raise SimulatedDbError, "db failure", fn ->
       Hydronite.transact(FailingRepo, fn -> {:error, :inner_abort} end, savepoint: true)
     end
+
+    FailingRepo.configure(false, fn sql, params ->
+      cond do
+        String.contains?(sql, "begin_transaction") ->
+          {:ok, %{rows: [[99, nil]]}}
+
+        String.contains?(sql, "end_transaction") and params == [99, nil, false] ->
+          {:error, err}
+      end
+    end)
+
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end) == {:error, err}
+    assert Hydronite.transact(FailingRepo, Ecto.Multi.new()) == {:error, err}
+
+    FailingRepo.configure(false, fn sql, params ->
+      cond do
+        String.contains?(sql, "begin_transaction") ->
+          {:ok, %{rows: [[99, nil]]}}
+
+        String.contains?(sql, "end_transaction") and params == [99, nil, true] ->
+          {:error, err}
+      end
+    end)
+
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, empty: :prune) == {:error, err}
+    assert Hydronite.transact(FailingRepo, Ecto.Multi.new(), empty: :prune) == {:error, err}
+
+    FailingRepo.configure(true, fn sql, params ->
+      cond do
+        String.starts_with?(sql, "SAVEPOINT") ->
+          {:ok, %{}}
+
+        String.contains?(sql, "begin_transaction") ->
+          {:ok, %{rows: [[99, 50]]}}
+
+        String.contains?(sql, "end_transaction") and params == [99, 50, true] ->
+          {:ok, %{}}
+
+        String.starts_with?(sql, "RELEASE SAVEPOINT") ->
+          {:ok, %{}}
+      end
+    end)
+
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true, empty: :prune) ==
+             {:ok, :x}
   end
 
   test "fetch_changes/2 returns active transaction changes and errors outside an audited transaction" do

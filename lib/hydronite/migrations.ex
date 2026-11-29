@@ -75,6 +75,7 @@ defmodule Hydronite.Migrations do
     create_outboxes_table(prefix)
     create_helper_functions(prefix)
     create_set_transaction_defaults_trigger(prefix)
+    create_transaction_helpers(prefix)
     create_capture_changes_procedure(prefix)
 
     :ok
@@ -89,6 +90,8 @@ defmodule Hydronite.Migrations do
     prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
     drop_schema = Keyword.get(opts, :drop_schema, true)
 
+    execute("DROP FUNCTION IF EXISTS \"#{prefix}\".end_transaction(BIGINT, BIGINT, BOOLEAN)")
+    execute("DROP FUNCTION IF EXISTS \"#{prefix}\".begin_transaction(JSONB)")
     execute("DROP FUNCTION IF EXISTS \"#{prefix}\".capture_changes()")
     execute("DROP TABLE IF EXISTS \"#{prefix}\".outboxes")
     execute("DROP TABLE IF EXISTS \"#{prefix}\".triggers")
@@ -408,6 +411,71 @@ defmodule Hydronite.Migrations do
     """)
   end
 
+  defp create_transaction_helpers(prefix) do
+    execute("""
+    CREATE OR REPLACE FUNCTION "#{prefix}".begin_transaction(
+      tx_meta JSONB DEFAULT '{}'::jsonb
+    ) RETURNS TABLE(tx_id BIGINT, previous_id BIGINT) AS
+    $body$
+    DECLARE
+      prev_text TEXT;
+      prev_id BIGINT := NULL;
+      new_id BIGINT;
+    BEGIN
+      prev_text := NULLIF(current_setting('#{prefix}.transaction_id', TRUE), '');
+
+      IF prev_text IS NOT NULL THEN
+        IF prev_text !~ '^[0-9]+$' THEN
+          RETURN QUERY SELECT NULL::BIGINT, NULL::BIGINT;
+          RETURN;
+        END IF;
+
+        prev_id := prev_text::BIGINT;
+
+        IF NOT EXISTS (
+          SELECT 1
+          FROM "#{prefix}".transactions
+          WHERE id = prev_id AND xact_id = pg_current_xact_id()
+        ) THEN
+          RETURN QUERY SELECT NULL::BIGINT, NULL::BIGINT;
+          RETURN;
+        END IF;
+      END IF;
+
+      INSERT INTO "#{prefix}".transactions (parent_id, meta)
+      VALUES (prev_id, COALESCE(tx_meta, '{}'::jsonb))
+      RETURNING id INTO new_id;
+
+      PERFORM set_config('#{prefix}.transaction_id', new_id::TEXT, TRUE);
+
+      RETURN QUERY SELECT new_id, prev_id;
+    END;
+    $body$
+    LANGUAGE plpgsql;
+    """)
+
+    execute("""
+    CREATE OR REPLACE FUNCTION "#{prefix}".end_transaction(
+      target_tx_id BIGINT,
+      previous_id BIGINT,
+      prune BOOLEAN DEFAULT FALSE
+    ) RETURNS VOID AS
+    $body$
+    BEGIN
+      IF prune THEN
+        DELETE FROM "#{prefix}".transactions
+        WHERE id = target_tx_id
+          AND NOT EXISTS (SELECT 1 FROM "#{prefix}".changes WHERE transaction_id = target_tx_id)
+          AND NOT EXISTS (SELECT 1 FROM "#{prefix}".transactions WHERE parent_id = target_tx_id);
+      END IF;
+
+      PERFORM set_config('#{prefix}.transaction_id', COALESCE(previous_id::TEXT, ''), TRUE);
+    END;
+    $body$
+    LANGUAGE plpgsql;
+    """)
+  end
+
   defp create_capture_changes_procedure(prefix) do
     execute("""
     CREATE OR REPLACE FUNCTION "#{prefix}".capture_changes() RETURNS TRIGGER AS
@@ -415,28 +483,27 @@ defmodule Hydronite.Migrations do
     DECLARE
       trigger_row RECORD;
       change_row "#{prefix}".changes;
-      pk_source RECORD;
       pk_col VARCHAR;
-      pk_col_val VARCHAR;
+      override_mode TEXT;
       active_tx_text TEXT;
       active_tx_id BIGINT;
+      raw_jsonb JSONB;
+      old_jsonb JSONB;
     BEGIN
-      WITH settings AS (
-        SELECT NULLIF(current_setting('#{prefix}.override_mode', TRUE), '')::TEXT AS override_mode
-      )
+      override_mode := NULLIF(current_setting('#{prefix}.override_mode', TRUE), '');
+
       SELECT
         primary_key_columns,
         excluded_columns,
         filtered_columns,
         CASE
-          WHEN settings.override_mode = 'override' AND mode = 'ignore' THEN 'capture'
-          WHEN settings.override_mode = 'override' AND mode = 'capture' THEN 'ignore'
-          ELSE COALESCE(settings.override_mode, mode::text)
+          WHEN override_mode = 'override' AND mode = 'ignore' THEN 'capture'
+          WHEN override_mode = 'override' AND mode = 'capture' THEN 'ignore'
+          ELSE COALESCE(override_mode, mode::text)
         END AS mode,
         store_changed_from
       INTO trigger_row
       FROM "#{prefix}".triggers
-      JOIN settings ON TRUE
       WHERE table_prefix = TG_TABLE_SCHEMA AND table_name = TG_TABLE_NAME;
 
       IF trigger_row IS NULL THEN
@@ -455,13 +522,13 @@ defmodule Hydronite.Migrations do
           TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'foreign_key_violation';
       END IF;
 
-      BEGIN
-        active_tx_id := active_tx_text::BIGINT;
-      EXCEPTION WHEN invalid_text_representation THEN
+      IF active_tx_text !~ '^[0-9]+$' THEN
         RAISE '(hydronite) % on table %.% with invalid active transaction % in #{prefix}.transactions',
           TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME, active_tx_text
           USING ERRCODE = 'foreign_key_violation';
-      END;
+      END IF;
+
+      active_tx_id := active_tx_text::BIGINT;
 
       IF NOT EXISTS (
         SELECT 1
@@ -486,52 +553,66 @@ defmodule Hydronite.Migrations do
         NULL
       );
 
-      IF trigger_row.primary_key_columns != '{}' THEN
-        IF TG_OP IN ('INSERT', 'UPDATE') THEN
-          pk_source := NEW;
-        ELSIF TG_OP = 'DELETE' THEN
-          pk_source := OLD;
-        END IF;
+      IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        raw_jsonb := to_jsonb(NEW.*);
+      ELSE
+        raw_jsonb := to_jsonb(OLD.*);
+      END IF;
 
+      IF trigger_row.primary_key_columns != '{}' THEN
         change_row.table_pk := '{}';
         FOREACH pk_col IN ARRAY trigger_row.primary_key_columns LOOP
-          EXECUTE 'SELECT $1.' || quote_ident(pk_col) || '::TEXT' USING pk_source INTO pk_col_val;
-          change_row.table_pk := change_row.table_pk || pk_col_val;
+          IF NOT (raw_jsonb ? pk_col) THEN
+            RAISE '(hydronite) primary key column % does not exist on table %.%',
+              pk_col, TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'undefined_column';
+          END IF;
+          change_row.table_pk := change_row.table_pk || (raw_jsonb ->> pk_col)::VARCHAR;
         END LOOP;
       END IF;
 
-      IF TG_OP IN ('INSERT', 'UPDATE') THEN
-        SELECT to_jsonb(NEW.*) - trigger_row.excluded_columns
-        INTO change_row.data;
-      ELSIF TG_OP = 'DELETE' THEN
-        SELECT to_jsonb(OLD.*) - trigger_row.excluded_columns
-        INTO change_row.data;
+      IF trigger_row.excluded_columns != '{}' THEN
+        change_row.data := raw_jsonb - trigger_row.excluded_columns;
+      ELSE
+        change_row.data := raw_jsonb;
       END IF;
 
       IF TG_OP = 'UPDATE' THEN
-        SELECT COALESCE(jsonb_object_agg(before.key, before.value), '{}'::jsonb)
-        FROM jsonb_each(to_jsonb(OLD.*) - trigger_row.excluded_columns) AS before
-        WHERE (change_row.data -> before.key) IS DISTINCT FROM before.value
-        INTO change_row.changed_from;
+        old_jsonb := to_jsonb(OLD.*);
 
-        SELECT ARRAY(SELECT k FROM jsonb_object_keys(change_row.changed_from) AS k ORDER BY k)
-        INTO change_row.changed;
+        IF trigger_row.excluded_columns != '{}' THEN
+          old_jsonb := old_jsonb - trigger_row.excluded_columns;
+        END IF;
 
-        IF change_row.changed = '{}' THEN
+        IF change_row.data = old_jsonb THEN
           RETURN NULL;
         END IF;
 
-        IF trigger_row.store_changed_from IS FALSE THEN
-          change_row.changed_from := NULL;
+        IF trigger_row.store_changed_from THEN
+          SELECT
+            array_agg(before.key ORDER BY before.key),
+            jsonb_object_agg(before.key, before.value)
+          FROM jsonb_each(old_jsonb) AS before
+          WHERE (change_row.data -> before.key) IS DISTINCT FROM before.value
+          INTO change_row.changed, change_row.changed_from;
+        ELSE
+          SELECT array_agg(before.key ORDER BY before.key)
+          FROM jsonb_each(old_jsonb) AS before
+          WHERE (change_row.data -> before.key) IS DISTINCT FROM before.value
+          INTO change_row.changed;
+        END IF;
+
+        IF change_row.changed IS NULL THEN
+          RETURN NULL;
         END IF;
       END IF;
 
-      SELECT "#{prefix}".jsonb_redact_keys(change_row.data, trigger_row.filtered_columns)
-      INTO change_row.data;
+      IF trigger_row.filtered_columns != '{}' THEN
+        change_row.data := "#{prefix}".jsonb_redact_keys(change_row.data, trigger_row.filtered_columns);
 
-      IF change_row.changed_from IS NOT NULL THEN
-        SELECT "#{prefix}".jsonb_redact_keys(change_row.changed_from, trigger_row.filtered_columns)
-        INTO change_row.changed_from;
+        IF change_row.changed_from IS NOT NULL THEN
+          change_row.changed_from :=
+            "#{prefix}".jsonb_redact_keys(change_row.changed_from, trigger_row.filtered_columns);
+        END IF;
       END IF;
 
       INSERT INTO "#{prefix}".changes VALUES (change_row.*);

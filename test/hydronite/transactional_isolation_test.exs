@@ -514,6 +514,108 @@ defmodule Hydronite.TransactionalIsolationTest do
     assert Enum.empty?(TestRepo.all(Query.transactions()))
   end
 
+  test "inserting 100 rows in one transact/3 allocates zero subtransactions and never overflows" do
+    {:ok, {subxact_count, overflowed?}} =
+      Hydronite.transact(
+        TestRepo,
+        fn ->
+          Enum.each(1..100, fn idx ->
+            TestRepo.insert!(%Item{name: "bulk_subxact_#{idx}"})
+          end)
+
+          %{rows: [[count, overflow]]} =
+            TestRepo.query!(
+              """
+              SELECT s.subxact_count, s.subxact_overflowed
+              FROM pg_stat_get_backend_idset() AS beid,
+                   LATERAL pg_stat_get_backend_subxact(beid) AS s
+              WHERE pg_stat_get_backend_pid(beid) = pg_backend_pid()
+              """,
+              []
+            )
+
+          {:ok, {count, overflow}}
+        end,
+        meta: %{action: "bulk_100_rows"}
+      )
+
+    assert subxact_count == 0
+    assert overflowed? == false
+    assert TestRepo.aggregate(Item, :count) == 100
+  end
+
+  test "top-level empty: :prune, empty: :keep GUC clearing, and savepoint stale transaction rejection" do
+    {:ok, :pruned} =
+      Hydronite.transact(
+        TestRepo,
+        fn -> {:ok, :pruned} end,
+        meta: %{action: "top_prune"},
+        empty: :prune
+      )
+
+    assert Enum.empty?(TestRepo.all(Query.transactions()))
+
+    {:ok, kept_item} =
+      Hydronite.transact(
+        TestRepo,
+        fn -> {:ok, TestRepo.insert!(%Item{name: "top_keep"})} end,
+        meta: %{action: "top_keep"},
+        empty: :keep
+      )
+
+    assert kept_item.name == "top_keep"
+    assert Enum.count(TestRepo.all(Query.transactions())) == 1
+
+    post_commit_error =
+      assert_raise Postgrex.Error, fn ->
+        TestRepo.insert!(%Item{name: "after_top_keep_commit"})
+      end
+
+    assert Exception.message(post_commit_error) =~ "without active transaction"
+
+    [committed_tx] = TestRepo.all(Query.transactions())
+
+    {:ok, {stale_res, invalid_res, survived}} =
+      TestRepo.transact(fn ->
+        TestRepo.query!("SELECT set_config('hydronite.transaction_id', $1, true)", [
+          Integer.to_string(committed_tx.id)
+        ])
+
+        stale_res =
+          Hydronite.transact(
+            TestRepo,
+            fn -> {:ok, :unreachable} end,
+            meta: %{step: "stale_sp"},
+            savepoint: true
+          )
+
+        TestRepo.query!("SELECT set_config('hydronite.transaction_id', 'not_numeric', true)", [])
+
+        invalid_res =
+          Hydronite.transact(
+            TestRepo,
+            fn -> {:ok, :unreachable} end,
+            meta: %{step: "invalid_sp"},
+            savepoint: true
+          )
+
+        TestRepo.query!("SELECT set_config('hydronite.transaction_id', '', true)", [])
+
+        {:ok, survived} =
+          Hydronite.transact(
+            TestRepo,
+            fn -> {:ok, TestRepo.insert!(%Item{name: "recovered_after_stale_sp"})} end,
+            meta: %{step: "recovered"}
+          )
+
+        {:ok, {stale_res, invalid_res, survived}}
+      end)
+
+    assert stale_res == {:error, :invalid_active_transaction}
+    assert invalid_res == {:error, :invalid_active_transaction}
+    assert survived.name == "recovered_after_stale_sp"
+  end
+
   test "top-level transact/3 with savepoint: true runs inside a real outer transaction without SAVEPOINT" do
     {:ok, item} =
       Hydronite.transact(
