@@ -6,11 +6,26 @@ defmodule Hydronite.Migrations do
   ## Ownership boundary
 
   Hydronite owns the `transactions`, `changes`, `triggers`, and `outboxes`
-  tables, their indexes, and the row capture trigger functions. Both
-  `transactions` and `changes` use explicit column lists on insert, so host
-  applications can add `DEFAULT` or `GENERATED ALWAYS AS (...) STORED` columns
-  (such as `organisation_id`, `inserted_at`, or typed `meta`/`data` extracts),
-  indexes, row-level security policies, and database role grants on either table.
+  tables, their indexes, and the row capture trigger functions. Host
+  applications own tenant columns, row-level security policies, custom
+  indexes, and database role grants on those tables.
+
+  ## Bespoke columns and naming
+
+  Both `transactions` and `changes` use explicit column lists on insert, so host
+  applications can extend either table with custom columns that allow `NULL`,
+  declare a `DEFAULT` (such as a session setting or `now()`), or use
+  `GENERATED ALWAYS AS (...) STORED`. This enables direct row-level security on
+  `changes`, PostgreSQL B-tree indexes over extracted metadata, and flat columns
+  for analytical sinks such as ClickHouse without joining back to
+  `transactions`.
+
+  Hydronite reserves unprefixed generic column names for future releases.
+  Namespace bespoke columns (for example `app_action` or `app_inserted_at`, or
+  a clear domain column such as `organisation_id`) so future Hydronite
+  migrations never collide with existing columns. If only PostgreSQL indexing is
+  needed without a physical column, add an expression index on `meta` or
+  `data` instead.
 
   ## Adding or changing an audited table
 

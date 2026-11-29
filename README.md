@@ -231,6 +231,58 @@ order_history =
   |> MyApp.Repo.all()
 ```
 
+## Auditing events without row changes
+
+Compliance trails often need records of sensitive actions that write no database rows: viewing a customer's billing details, revealing masked contact information, or clicking to export a VAT report.
+
+Because `Hydronite.transact/3` defaults to `empty: :keep`, wrapping the real read or export check in `Repo.audit_transact/2` records the transaction even when zero row changes occur. If authorisation or the underlying lookup returns `{:error, reason}`, the transaction rolls back so no false access record is saved; if it succeeds, the entry flows through `Hydronite.Query.roots/1` and outbox workers like any other transaction (`changes: []`).
+
+```elixir
+defmodule MyApp.Billing do
+  alias MyApp.Repo
+
+  def view_customer_billing(customer_id, actor) do
+    Repo.audit_transact(
+      fn -> fetch_customer_billing(customer_id, actor) end,
+      meta: %{
+        actor: %{type: "user", id: actor.id, name: actor.name},
+        action: "viewed_customer_billing",
+        customer_id: customer_id
+      }
+    )
+  end
+end
+```
+
+When support agent Maya Chen opens customer `#512`'s billing view, `hydronite.transactions` gets a root row (`parent_id = NULL`, `depth = 0`) with Maya's metadata and no `changes` rows. Pass `empty: :prune` for scopes that should disappear when nothing changes in the database.
+
+## Extending tables with bespoke columns
+
+Both `transactions` and `changes` use explicit column lists on insert, so you can add columns directly to either table via migrations—useful for multi-tenant row-level security on `changes`, typed B-tree indexes in PostgreSQL, or flat columns for analytical replicas such as ClickHouse.
+
+Any column added to `transactions` or `changes` must accept `NULL`, declare a `DEFAULT`, or be `GENERATED ALWAYS AS (...) STORED`:
+
+```sql
+-- Populate tenant ownership directly from PostgreSQL transaction-local settings
+ALTER TABLE hydronite.transactions
+  ADD COLUMN organisation_id uuid NOT NULL
+  DEFAULT NULLIF(current_setting('app.organisation_id', true), '')::uuid;
+
+ALTER TABLE hydronite.changes
+  ADD COLUMN organisation_id uuid NOT NULL
+  DEFAULT NULLIF(current_setting('app.organisation_id', true), '')::uuid,
+  ADD COLUMN app_inserted_at timestamptz NOT NULL DEFAULT now();
+
+-- Extract typed columns for PostgreSQL indexes and flat ClickHouse sinks
+ALTER TABLE hydronite.transactions
+  ADD COLUMN app_action text GENERATED ALWAYS AS (meta->>'action') STORED;
+
+CREATE INDEX transactions_app_action_inserted_at_index
+  ON hydronite.transactions (app_action, inserted_at);
+```
+
+Hydronite reserves unprefixed generic column names for future releases. Namespace bespoke columns (such as `app_action` or `app_inserted_at`, or clear domain identifiers like `organisation_id`) to avoid column-name collisions on future upgrades, or use expression indexes directly on `meta` and `data` when you only need faster PostgreSQL queries.
+
 ## Acknowledgements & License
 
 Hydronite is derived from [Carbonite](https://github.com/bitcrowd/carbonite) by [bitcrowd GmbH](https://bitcrowd.net/) (Apache-2.0) and extends that trigger model with nested audited transactions, tree queries, zero-savepoint nesting by default, `TRUNCATE` guards, and `pg_snapshot_xmin` outbox polling.

@@ -12,6 +12,18 @@ defmodule Hydronite do
   `override_mode/2` for test factories and maintenance writes that intentionally
   bypass auditing.
 
+  ## Auditing events without row changes
+
+  `transact/3` defaults to `empty: :keep`, so compliance-relevant events that
+  make no database writes—such as opening a customer's billing page, revealing a
+  phone number or bank detail, exporting a VAT report, or signing in—are
+  recorded through `transact/3` just like mutations. Wrap the real read or
+  export check inside `transact/3`: if authorisation fails or raises, the
+  transaction rolls back so no false access record is left behind; when it
+  commits, the transaction row appears in `Hydronite.Query.roots/1` and
+  `process/4` with an empty `changes` list. Pass `empty: :prune` when
+  change-free scopes should be deleted on exit.
+
   ## Nesting and savepoints
 
   Calls to `transact/3` nest arbitrarily: each nested call records its own
