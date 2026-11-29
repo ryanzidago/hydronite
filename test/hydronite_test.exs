@@ -712,6 +712,9 @@ defmodule HydroniteTest do
     @spec in_transaction?() :: boolean()
     def in_transaction?, do: Process.get({__MODULE__, :in_transaction}, false)
 
+    @spec last_transact_opts() :: list({:timeout, timeout()}) | nil
+    def last_transact_opts, do: Process.get({__MODULE__, :transact_opts})
+
     @spec transact(
             fun_or_multi :: (-> term()) | Ecto.Multi.t(),
             opts :: list({:timeout, timeout()})
@@ -722,7 +725,10 @@ defmodule HydroniteTest do
       {:ok, Map.new(Ecto.Multi.to_list(multi), fn {name, _op} -> {name, :ok} end)}
     end
 
-    def transact(fun, _opts), do: fun.()
+    def transact(fun, opts) do
+      Process.put({__MODULE__, :transact_opts}, opts)
+      fun.()
+    end
 
     @spec query(sql :: String.t(), params :: list()) :: term()
     def query(sql, params) do
@@ -930,5 +936,30 @@ defmodule HydroniteTest do
       end)
 
     assert Enum.count(changes) == 2
+  end
+
+  test "forwards :timeout option to repo.transact/2 for savepoint: false, savepoint: true, and Multi" do
+    FailingRepo.configure(false, fn sql ->
+      cond do
+        String.contains?(sql, "begin_transaction") -> {:ok, %{rows: [[10, nil]]}}
+        String.contains?(sql, "end_transaction") -> {:ok, %{}}
+      end
+    end)
+
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :ok} end,
+             savepoint: false,
+             timeout: 12_345
+           ) ==
+             {:ok, :ok}
+
+    assert FailingRepo.last_transact_opts() == [timeout: 12_345]
+
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :ok} end, savepoint: true, timeout: 12_345) ==
+             {:ok, :ok}
+
+    assert FailingRepo.last_transact_opts() == [timeout: 12_345]
+
+    assert Hydronite.transact(FailingRepo, Ecto.Multi.new(), timeout: 12_345) == {:ok, %{}}
+    assert FailingRepo.last_transact_opts() == [timeout: 12_345]
   end
 end

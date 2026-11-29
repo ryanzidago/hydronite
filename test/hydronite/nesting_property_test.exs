@@ -44,7 +44,9 @@ defmodule Hydronite.NestingPropertyTest do
             steps <- action_gen(3),
             max_runs: 60
           ) do
-      TestRepo.query!("TRUNCATE public.items, hydronite.transactions RESTART IDENTITY CASCADE")
+      Hydronite.without_capture(TestRepo, fn ->
+        TestRepo.query!("TRUNCATE public.items, hydronite.transactions RESTART IDENTITY CASCADE")
+      end)
 
       model = %{
         next_item_id: 1,

@@ -230,3 +230,10 @@ order_history =
   |> Hydronite.Query.changes(preload: true)
   |> MyApp.Repo.all()
 ```
+
+## Acknowledgements & License
+
+Hydronite is derived from [Carbonite](https://github.com/bitcrowd/carbonite) by [bitcrowd GmbH](https://bitcrowd.net/) (Apache-2.0) and extends that trigger model with nested audited transactions, tree queries, zero-savepoint nesting by default, `TRUNCATE` guards, and `pg_snapshot_xmin` outbox polling.
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and attribution notices.
+

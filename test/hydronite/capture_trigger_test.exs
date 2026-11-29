@@ -1,9 +1,11 @@
 defmodule Hydronite.CaptureTriggerTest do
-  use Hydronite.DataCase, async: true
+  # async: false because TRUNCATE acquires AccessExclusiveLock
+  use Hydronite.DataCase, async: false
 
   alias Hydronite.Change
   alias Hydronite.Query
   alias Hydronite.Test.CompositeItem
+  alias Hydronite.Test.IgnoredItem
   alias Hydronite.Test.Item
   alias Hydronite.Test.NoPkItem
   alias Hydronite.Transaction
@@ -624,5 +626,71 @@ defmodule Hydronite.CaptureTriggerTest do
     assert c3.changed_from == %{"count" => 2, "label" => "l1"}
     assert c4.data["label"] == "l3"
     assert c4.data["count"] == 3
+  end
+
+  test "blocks TRUNCATE while capture is active and allows it only when ignored or bypassed" do
+    Hydronite.transact(
+      TestRepo,
+      fn ->
+        TestRepo.insert!(%Item{name: "keep_me"})
+        TestRepo.insert!(%IgnoredItem{label: "ign_1"})
+        {:ok, :seeded}
+      end,
+      meta: %{op: "seed"}
+    )
+
+    outside_err =
+      assert_raise Postgrex.Error, fn ->
+        TestRepo.query!("TRUNCATE public.items")
+      end
+
+    assert outside_err.postgres.code == :restrict_violation
+    assert Exception.message(outside_err) =~ "TRUNCATE on table public.items is not allowed"
+
+    inside_err =
+      assert_raise Postgrex.Error, fn ->
+        Hydronite.transact(
+          TestRepo,
+          fn ->
+            TestRepo.query!("TRUNCATE public.items")
+            {:ok, :unreachable}
+          end,
+          meta: %{op: "truncate_attempt"}
+        )
+      end
+
+    assert inside_err.postgres.code == :restrict_violation
+
+    TestRepo.query!("TRUNCATE public.ignored_items")
+    assert TestRepo.aggregate(IgnoredItem, :count) == 0
+
+    override_err =
+      assert_raise Postgrex.Error, fn ->
+        Hydronite.transact(
+          TestRepo,
+          fn ->
+            Hydronite.override_mode(TestRepo, to: :capture)
+            TestRepo.query!("TRUNCATE public.ignored_items")
+            {:ok, :unreachable}
+          end,
+          meta: %{op: "truncate_override_capture"}
+        )
+      end
+
+    assert override_err.postgres.code == :restrict_violation
+
+    Hydronite.without_capture(TestRepo, fn ->
+      TestRepo.query!("TRUNCATE public.items")
+    end)
+
+    assert TestRepo.aggregate(Item, :count) == 0
+
+    missing_err =
+      assert_raise Postgrex.Error, fn ->
+        TestRepo.query!("DELETE FROM hydronite.triggers WHERE table_name = 'items'")
+        TestRepo.query!("TRUNCATE public.items")
+      end
+
+    assert Exception.message(missing_err) =~ "has no trigger record in hydronite.triggers"
   end
 end

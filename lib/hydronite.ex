@@ -46,6 +46,17 @@ defmodule Hydronite do
   `pg_snapshot_xmin` is cluster-wide in PostgreSQL, a long-running write
   transaction in another database on the same server holds `xmin` back until it
   commits.
+
+  ## Known limitation: transaction-local setting trust boundary
+
+  Hydronite rejects writes and nested calls whenever `<prefix>.transaction_id` is
+  missing, non-numeric, or belongs to another PostgreSQL transaction. Within
+  the same database transaction, however, all sibling scopes share the same
+  `pg_current_xact_id()`, so code executing raw `set_config('hydronite.*', ...)`
+  can still point `hydronite.transaction_id` at a sibling scope or set
+  `hydronite.override_mode` to `'ignore'`. Hydronite prevents accidental
+  unattributed writes and cross-transaction spoofing, not deliberate session GUC
+  tampering by trusted application SQL.
   """
 
   import Ecto.Query
@@ -185,13 +196,13 @@ defmodule Hydronite do
     end
   end
 
-  defp execute_transact(repo, fun, prefix, empty_policy, meta, true, _transact_opts) do
+  defp execute_transact(repo, fun, prefix, empty_policy, meta, true, transact_opts) do
     if repo.in_transaction?() do
       run_in_savepoint(repo, prefix, empty_policy, meta, fun)
     else
       repo.transact(
         fn -> run_in_transaction(repo, prefix, empty_policy, meta, fun) end,
-        []
+        transact_opts
       )
     end
   end

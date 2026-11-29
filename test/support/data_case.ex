@@ -58,7 +58,7 @@ defmodule Hydronite.DataCase do
 
   @spec clean_tables!() :: :ok
   def clean_tables! do
-    _result =
+    Hydronite.without_capture(TestRepo, fn ->
       TestRepo.query!("""
       TRUNCATE
         public.items,
@@ -69,6 +69,7 @@ defmodule Hydronite.DataCase do
         hydronite.outboxes
       RESTART IDENTITY CASCADE
       """)
+    end)
 
     :ok
   end

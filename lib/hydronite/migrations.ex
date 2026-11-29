@@ -77,6 +77,7 @@ defmodule Hydronite.Migrations do
     create_set_transaction_defaults_trigger(prefix)
     create_transaction_helpers(prefix)
     create_capture_changes_procedure(prefix)
+    create_prevent_truncate_procedure(prefix)
 
     :ok
   end
@@ -92,6 +93,7 @@ defmodule Hydronite.Migrations do
 
     execute("DROP FUNCTION IF EXISTS \"#{prefix}\".end_transaction(BIGINT, BIGINT, BOOLEAN)")
     execute("DROP FUNCTION IF EXISTS \"#{prefix}\".begin_transaction(JSONB)")
+    execute("DROP FUNCTION IF EXISTS \"#{prefix}\".prevent_truncate()")
     execute("DROP FUNCTION IF EXISTS \"#{prefix}\".capture_changes()")
     execute("DROP TABLE IF EXISTS \"#{prefix}\".outboxes")
     execute("DROP TABLE IF EXISTS \"#{prefix}\".triggers")
@@ -110,9 +112,12 @@ defmodule Hydronite.Migrations do
   end
 
   @doc """
-  Installs an immediate `AFTER INSERT OR UPDATE OR DELETE` capture trigger on
-  `table` and registers its configuration (`store_changed_from: true`,
-  `primary_key_columns: ["id"]`, `mode: :capture` by default).
+  Installs an immediate `AFTER INSERT OR UPDATE OR DELETE` capture trigger and
+  a `BEFORE TRUNCATE` guard trigger on `table`, and registers its configuration
+  (`store_changed_from: true`, `primary_key_columns: ["id"]`, `mode: :capture`
+  by default). Blocking `TRUNCATE` while capture is enabled ensures table rows
+  cannot be wiped without an audit record; use `Hydronite.without_capture/3` or
+  `Hydronite.override_mode/2` when intentional truncation is required.
   """
   @spec create_trigger(table :: table_name(), opts :: list(trigger_option())) :: :ok
   def create_trigger(table, opts \\ []) do
@@ -157,15 +162,27 @@ defmodule Hydronite.Migrations do
     EXECUTE FUNCTION "#{prefix}".capture_changes()
     """)
 
+    execute("""
+    CREATE TRIGGER "#{prefix}_prevent_truncate_trigger"
+    BEFORE TRUNCATE
+    ON "#{table_prefix}"."#{table_name}"
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION "#{prefix}".prevent_truncate()
+    """)
+
     :ok
   end
 
-  @doc "Removes the capture trigger and its configuration row for `table`."
+  @doc "Removes the capture and truncate guard triggers and configuration row for `table`."
   @spec drop_trigger(table :: table_name(), opts :: list(trigger_target_option())) :: :ok
   def drop_trigger(table, opts \\ []) do
     prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
     table_prefix = Prefix.require_valid_ident(Keyword.get(opts, :table_prefix, "public"))
     table_name = Prefix.require_valid_ident(table)
+
+    execute(
+      ~s|DROP TRIGGER IF EXISTS "#{prefix}_prevent_truncate_trigger" ON "#{table_prefix}"."#{table_name}"|
+    )
 
     execute(
       ~s|DROP TRIGGER IF EXISTS "#{prefix}_capture_trigger" ON "#{table_prefix}"."#{table_name}"|
@@ -618,6 +635,43 @@ defmodule Hydronite.Migrations do
       INSERT INTO "#{prefix}".changes VALUES (change_row.*);
 
       RETURN NULL;
+    END;
+    $body$
+    LANGUAGE plpgsql;
+    """)
+  end
+
+  defp create_prevent_truncate_procedure(prefix) do
+    execute("""
+    CREATE OR REPLACE FUNCTION "#{prefix}".prevent_truncate() RETURNS TRIGGER AS
+    $body$
+    DECLARE
+      override_mode TEXT;
+      trigger_mode_val TEXT;
+    BEGIN
+      override_mode := NULLIF(current_setting('#{prefix}.override_mode', TRUE), '');
+
+      SELECT
+        CASE
+          WHEN override_mode = 'override' AND mode = 'ignore' THEN 'capture'
+          WHEN override_mode = 'override' AND mode = 'capture' THEN 'ignore'
+          ELSE COALESCE(override_mode, mode::text)
+        END
+      INTO trigger_mode_val
+      FROM "#{prefix}".triggers
+      WHERE table_prefix = TG_TABLE_SCHEMA AND table_name = TG_TABLE_NAME;
+
+      IF trigger_mode_val IS NULL THEN
+        RAISE '(hydronite) TRUNCATE on table %.% has no trigger record in #{prefix}.triggers',
+          TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'no_data_found';
+      END IF;
+
+      IF trigger_mode_val = 'ignore' THEN
+        RETURN NULL;
+      END IF;
+
+      RAISE '(hydronite) TRUNCATE on table %.% is not allowed while capture is enabled; use DELETE inside an audited transaction or without_capture/3',
+        TG_TABLE_SCHEMA, TG_TABLE_NAME USING ERRCODE = 'restrict_violation';
     END;
     $body$
     LANGUAGE plpgsql;

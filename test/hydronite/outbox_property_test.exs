@@ -23,9 +23,11 @@ defmodule Hydronite.OutboxPropertyTest do
               StreamData.list_of(StreamData.integer(0..8), min_length: 0, max_length: 2),
             max_runs: 40
           ) do
-      TestRepo.query!(
-        "TRUNCATE public.items, hydronite.transactions, hydronite.outboxes RESTART IDENTITY CASCADE"
-      )
+      Hydronite.without_capture(TestRepo, fn ->
+        TestRepo.query!(
+          "TRUNCATE public.items, hydronite.transactions, hydronite.outboxes RESTART IDENTITY CASCADE"
+        )
+      end)
 
       TestRepo.query!("INSERT INTO hydronite.outboxes (name) VALUES ('prop_main')")
 

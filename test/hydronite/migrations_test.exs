@@ -288,7 +288,7 @@ defmodule Hydronite.MigrationsTest do
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'default'
-          AND p.proname IN ('begin_transaction', 'end_transaction')
+          AND p.proname IN ('begin_transaction', 'end_transaction', 'prevent_truncate')
       )
       """)
 
@@ -715,7 +715,10 @@ defmodule Hydronite.MigrationsTest do
 
   test "supports custom prefix across every Hydronite and Query API and isolates concurrent prefixes" do
     on_exit(fn ->
-      TestRepo.query!("TRUNCATE public.items, hydronite.transactions RESTART IDENTITY CASCADE")
+      Hydronite.without_capture(TestRepo, fn ->
+        TestRepo.query!("TRUNCATE public.items, hydronite.transactions RESTART IDENTITY CASCADE")
+      end)
+
       TestRepo.query!("DROP TABLE IF EXISTS public.alt_items")
       TestRepo.query!("DROP SCHEMA IF EXISTS hydronite_alt_full CASCADE")
       TestRepo.query!("DELETE FROM schema_migrations WHERE version >= 20261129000000")
@@ -857,7 +860,10 @@ defmodule Hydronite.MigrationsTest do
 
   test "enforces transaction constraints, cascades, and nested FK/unique savepoint recovery" do
     on_exit(fn ->
-      TestRepo.query!("TRUNCATE public.items, hydronite.transactions RESTART IDENTITY CASCADE")
+      Hydronite.without_capture(TestRepo, fn ->
+        TestRepo.query!("TRUNCATE public.items, hydronite.transactions RESTART IDENTITY CASCADE")
+      end)
+
       TestRepo.query!("DROP TABLE IF EXISTS public.unique_items")
       TestRepo.query!("DROP TABLE IF EXISTS public.child_items")
       TestRepo.query!("DROP TABLE IF EXISTS public.parent_items")

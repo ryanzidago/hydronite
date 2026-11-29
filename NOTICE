@@ -1,0 +1,10 @@
+Hydronite
+Copyright 2026 Ryan Zidago
+
+This product includes design patterns, API conventions, and PostgreSQL trigger
+ideas derived from Carbonite (https://github.com/bitcrowd/carbonite),
+copyright 2021-2022 Bitcrowd GmbH, licensed under the Apache License, Version 2.0.
+
+Substantial modifications were made to support nested audited transactions,
+tree queries, zero-savepoint nesting by default, PL/pgSQL lifecycle helpers,
+TRUNCATE guards, and pg_snapshot_xmin outbox polling.
