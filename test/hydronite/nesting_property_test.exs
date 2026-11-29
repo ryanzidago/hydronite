@@ -25,6 +25,7 @@ defmodule Hydronite.NestingPropertyTest do
         StreamData.fixed_map(%{
           tag: StreamData.integer(1..1_000),
           empty: StreamData.member_of([:keep, :prune]),
+          savepoint: StreamData.member_of([false, true]),
           outcome: StreamData.frequency([{5, :commit}, {2, :rollback}, {1, :raise}]),
           steps: action_gen(max_depth - 1)
         })
@@ -54,7 +55,7 @@ defmodule Hydronite.NestingPropertyTest do
         changes: []
       }
 
-      root_spec = %{tag: 0, empty: root_empty, outcome: :commit, steps: steps}
+      root_spec = %{tag: 0, empty: root_empty, savepoint: false, outcome: :commit, steps: steps}
 
       {:ok, model} = run_both(root_spec, nil, nil, 0, model)
 
@@ -113,7 +114,7 @@ defmodule Hydronite.NestingPropertyTest do
          depth,
          model
        ) do
-    %{tag: tag, empty: empty, outcome: outcome, steps: steps} = spec
+    %{tag: tag, empty: empty, steps: steps} = spec
     tx_id = model.next_tx_id
     actual_root_id = root_id || tx_id
 
@@ -134,12 +135,12 @@ defmodule Hydronite.NestingPropertyTest do
     }
 
     result =
-      execute_tx_spec(steps, tx_id, actual_root_id, depth, tx_model, tag, empty, outcome)
+      execute_tx_spec(steps, tx_id, actual_root_id, depth, tx_model, spec)
 
     apply_outcome(result, tx_id, empty, snapshot)
   end
 
-  defp execute_tx_spec(steps, tx_id, actual_root_id, depth, tx_model, tag, empty, :raise) do
+  defp execute_tx_spec(steps, tx_id, actual_root_id, depth, tx_model, %{outcome: :raise} = spec) do
     assert_raise RuntimeError, "property_abort", fn ->
       Hydronite.transact(
         TestRepo,
@@ -148,28 +149,37 @@ defmodule Hydronite.NestingPropertyTest do
           # credo:disable-for-next-line Bylaw.Credo.Check.Elixir.NoRaise
           raise "property_abort"
         end,
-        meta: %{tag: tag},
-        empty: empty
+        meta: %{tag: spec.tag},
+        empty: spec.empty,
+        savepoint: true
       )
     end
 
     {:error, {:abort, tx_model}}
   end
 
-  defp execute_tx_spec(steps, tx_id, actual_root_id, depth, tx_model, tag, empty, outcome) do
+  defp execute_tx_spec(steps, tx_id, actual_root_id, depth, tx_model, spec) do
+    use_savepoint =
+      if spec.outcome == :rollback do
+        true
+      else
+        spec.savepoint
+      end
+
     Hydronite.transact(
       TestRepo,
       fn ->
         final_model = run_steps(steps, tx_id, actual_root_id, depth + 1, tx_model)
 
-        if outcome == :commit do
+        if spec.outcome == :commit do
           {:ok, final_model}
         else
           {:error, {:abort, final_model}}
         end
       end,
-      meta: %{tag: tag},
-      empty: empty
+      meta: %{tag: spec.tag},
+      empty: spec.empty,
+      savepoint: use_savepoint
     )
   end
 

@@ -1,6 +1,8 @@
 defmodule HydroniteTest do
   use Hydronite.DataCase, async: true
 
+  doctest Hydronite
+
   alias Hydronite.Query
   alias Hydronite.Test.IgnoredItem
   alias Hydronite.Test.Item
@@ -89,7 +91,8 @@ defmodule HydroniteTest do
                 TestRepo.insert!(%Item{name: "inner_item"})
                 {:ok, :inner_done}
               end,
-              meta: %{step: "inner"}
+              meta: %{step: "inner"},
+              savepoint: true
             )
 
           TestRepo.insert!(%Item{name: "outer_after"})
@@ -165,7 +168,8 @@ defmodule HydroniteTest do
                 TestRepo.insert!(%Item{name: "rolled_back"})
                 {:error, :inner_failed}
               end,
-              meta: %{step: "inner"}
+              meta: %{step: "inner"},
+              savepoint: true
             )
 
           TestRepo.insert!(%Item{name: "kept_after"})
@@ -200,7 +204,8 @@ defmodule HydroniteTest do
                 TestRepo.insert!(%Item{name: "discarded"})
                 raise "boom"
               end,
-              meta: %{step: "inner"}
+              meta: %{step: "inner"},
+              savepoint: true
             )
           end
 
@@ -339,22 +344,33 @@ defmodule HydroniteTest do
   end
 
   test "without_capture/3 skips capturing inside an audited transaction and restores mode normally" do
-    {:ok, {skipped, captured}} =
+    result =
       Hydronite.transact(
         TestRepo,
         fn ->
           skipped =
+            Hydronite.without_capture(
+              TestRepo,
+              fn ->
+                TestRepo.insert!(%Item{name: "inner_bypassed"})
+              end,
+              savepoint: true
+            )
+
+          inline_skipped =
             Hydronite.without_capture(TestRepo, fn ->
-              TestRepo.insert!(%Item{name: "inner_bypassed"})
+              TestRepo.insert!(%Item{name: "inner_bypassed_inline"})
             end)
 
           captured = TestRepo.insert!(%Item{name: "inner_captured_after"})
-          {:ok, {skipped, captured}}
+          {:ok, {skipped, inline_skipped, captured}}
         end,
         meta: %{step: "outer_without_capture"}
       )
 
+    {:ok, {skipped, inline_skipped, captured}} = result
     assert skipped.name == "inner_bypassed"
+    assert inline_skipped.name == "inner_bypassed_inline"
     assert captured.name == "inner_captured_after"
     [tx] = TestRepo.all(Query.transactions(preload: true))
     assert Enum.map(tx.changes, & &1.data["name"]) == ["inner_captured_after"]
@@ -407,13 +423,21 @@ defmodule HydroniteTest do
     assert Enum.map(tx.changes, & &1.data["label"]) == ["captured", "flipped_to_capture"]
   end
 
-  test "raises ArgumentError on invalid meta, empty policy, override mode, or callback return value" do
+  test "raises ArgumentError on invalid meta, empty policy, savepoint option, override mode, or callback return value" do
     assert_raise ArgumentError, ~r/expected :meta to be a map/, fn ->
       Hydronite.transact(TestRepo, fn -> {:ok, :x} end, meta: :not_a_map)
     end
 
     assert_raise ArgumentError, fn ->
       Hydronite.transact(TestRepo, fn -> {:ok, :x} end, empty: :invalid)
+    end
+
+    assert_raise ArgumentError, ~r/expected :savepoint to be a boolean/, fn ->
+      Hydronite.transact(TestRepo, fn -> {:ok, :x} end, savepoint: :yes)
+    end
+
+    assert_raise ArgumentError, ~r/expected :savepoint to be a boolean/, fn ->
+      Hydronite.without_capture(TestRepo, fn -> :ok end, savepoint: :yes)
     end
 
     assert_raise ArgumentError, fn ->
@@ -431,7 +455,8 @@ defmodule HydroniteTest do
                 TestRepo.insert!(%Item{name: "rolled_back_on_bad_return"})
                 :not_a_tuple
               end,
-              meta: %{step: "bad_return"}
+              meta: %{step: "bad_return"},
+              savepoint: true
             )
           end
 
@@ -461,7 +486,8 @@ defmodule HydroniteTest do
                   TestRepo.query!("INSERT INTO public.items (name) VALUES (NULL)")
                   {:ok, :unreachable}
                 end,
-                meta: %{step: "failing_sql"}
+                meta: %{step: "failing_sql"},
+                savepoint: true
               )
             end
 
@@ -501,7 +527,8 @@ defmodule HydroniteTest do
                   TestRepo.insert!(%Item{name: "thrown_item"})
                   throw(:bailout)
                 end,
-                meta: %{step: "throws"}
+                meta: %{step: "throws"},
+                savepoint: true
               )
             )
 
@@ -509,10 +536,14 @@ defmodule HydroniteTest do
 
           exited =
             catch_exit(
-              Hydronite.without_capture(TestRepo, fn ->
-                TestRepo.insert!(%Item{name: "exited_untracked"})
-                exit(:halt_now)
-              end)
+              Hydronite.without_capture(
+                TestRepo,
+                fn ->
+                  TestRepo.insert!(%Item{name: "exited_untracked"})
+                  exit(:halt_now)
+                end,
+                savepoint: true
+              )
             )
 
           assert exited == :halt_now
@@ -581,7 +612,8 @@ defmodule HydroniteTest do
                     TestRepo.insert!(%Item{name: "will_abort"})
                     {:error, :aborted}
                   end,
-                  meta: %{lvl: 2}
+                  meta: %{lvl: 2},
+                  savepoint: true
                 )
 
               {:ok, :middle_done}
@@ -642,7 +674,8 @@ defmodule HydroniteTest do
             TestRepo.insert!(%Item{name: "sib_abort_#{idx}"})
             {:error, :rolled_back}
           end,
-          meta: %{sib: idx}
+          meta: %{sib: idx},
+          savepoint: true
         )
 
       2 ->
@@ -728,6 +761,24 @@ defmodule HydroniteTest do
 
     FailingRepo.configure(true, fn sql ->
       cond do
+        String.starts_with?(sql, "SELECT COALESCE") -> {:ok, %{rows: [[""]]}}
+        String.contains?(sql, "'ignore'") -> {:ok, %{}}
+        String.starts_with?(sql, "SELECT set_config") -> {:error, err}
+      end
+    end)
+
+    assert_raise SimulatedDbError, "db failure", fn ->
+      Hydronite.without_capture(FailingRepo, fn -> :ok end)
+    end
+
+    FailingRepo.configure(true, fn _sql -> {:error, err} end)
+
+    assert_raise SimulatedDbError, "db failure", fn ->
+      Hydronite.without_capture(FailingRepo, fn -> :ok end, savepoint: true)
+    end
+
+    FailingRepo.configure(true, fn sql ->
+      cond do
         String.starts_with?(sql, "SAVEPOINT") -> {:ok, %{}}
         String.starts_with?(sql, "SELECT COALESCE") -> {:ok, %{rows: [[""]]}}
         String.contains?(sql, "'ignore'") -> {:ok, %{}}
@@ -737,11 +788,11 @@ defmodule HydroniteTest do
     end)
 
     assert_raise SimulatedDbError, "db failure", fn ->
-      Hydronite.without_capture(FailingRepo, fn -> :ok end)
+      Hydronite.without_capture(FailingRepo, fn -> :ok end, savepoint: true)
     end
 
     FailingRepo.configure(true, fn _sql -> {:error, err} end)
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end) == {:error, err}
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
 
     FailingRepo.configure(true, fn sql ->
       cond do
@@ -750,7 +801,7 @@ defmodule HydroniteTest do
       end
     end)
 
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end) == {:error, err}
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
 
     FailingRepo.configure(true, fn sql ->
       cond do
@@ -759,7 +810,7 @@ defmodule HydroniteTest do
       end
     end)
 
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end) == {:error, err}
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
 
     FailingRepo.configure(true, fn sql ->
       cond do
@@ -771,7 +822,7 @@ defmodule HydroniteTest do
       end
     end)
 
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end) == {:error, err}
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
 
     FailingRepo.configure(true, fn sql ->
       cond do
@@ -784,7 +835,7 @@ defmodule HydroniteTest do
       end
     end)
 
-    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end) == {:error, err}
+    assert Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true) == {:error, err}
 
     FailingRepo.configure(true, fn sql ->
       cond do
@@ -797,7 +848,7 @@ defmodule HydroniteTest do
     end)
 
     assert_raise SimulatedDbError, "db failure", fn ->
-      Hydronite.transact(FailingRepo, fn -> {:ok, :x} end)
+      Hydronite.transact(FailingRepo, fn -> {:ok, :x} end, savepoint: true)
     end
 
     FailingRepo.configure(true, fn sql ->
@@ -811,7 +862,22 @@ defmodule HydroniteTest do
     end)
 
     assert_raise SimulatedDbError, "db failure", fn ->
-      Hydronite.transact(FailingRepo, fn -> {:error, :inner_abort} end)
+      Hydronite.transact(FailingRepo, fn -> {:error, :inner_abort} end, savepoint: true)
     end
+  end
+
+  test "fetch_changes/2 returns active transaction changes and errors outside an audited transaction" do
+    assert Hydronite.fetch_changes(TestRepo) == {:error, :no_active_transaction}
+
+    {:ok, changes} =
+      Hydronite.transact(TestRepo, fn ->
+        first = TestRepo.insert!(%Item{name: "first"})
+        second = TestRepo.insert!(%Item{name: "second"})
+        assert {:ok, fetched} = Hydronite.fetch_changes(TestRepo)
+        assert Enum.map(fetched, & &1.table_pk) == [[to_string(first.id)], [to_string(second.id)]]
+        {:ok, fetched}
+      end)
+
+    assert Enum.count(changes) == 2
   end
 end

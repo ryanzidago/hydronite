@@ -1,11 +1,31 @@
 defmodule Hydronite.Migrations do
   @moduledoc """
-  Installs, removes, and configures Hydronite's PostgreSQL schema and triggers in
-  Ecto migrations.
+  Installs, removes, and configures Hydronite's PostgreSQL schema, outboxes, and
+  triggers in Ecto migrations.
 
-  Owns the `transactions`, `changes`, and `triggers` tables, their indexes, and
-  the row capture trigger function. Does not own host-app columns, row-level
-  security policies, or database role grants.
+  ## Ownership boundary
+
+  Hydronite owns the `transactions`, `changes`, `triggers`, and `outboxes`
+  tables, their indexes, and the row capture trigger functions. Host
+  applications own tenant columns (such as `organisation_id`), row-level
+  security policies, and database role grants on those tables.
+
+  ## Adding or changing an audited table
+
+  1. Call `create_trigger/2` in the migration creating the table (or immediately
+     after creating it) so writes never bypass capture.
+  2. When adding columns containing credentials, tokens, or high-churn blobs,
+     update `excluded_columns` or `filtered_columns` via `put_trigger_config/4`.
+  3. Call `drop_trigger/2` for every covered table before calling `down/1`.
+
+  ## Known limitation: dropping and recreating schemas on pooled connections
+
+  Recreating a Hydronite schema in the same database process (`down/1` followed
+  by `up/1`) assigns new PostgreSQL OIDs to custom enum types such as
+  `change_op`. Subsequent queries reusing cached prepared statements on pooled
+  connections will raise `ERROR 0A000 (feature_not_supported): cached plan must
+  not change result type` unless run with `prepare: :unnamed` or recycled
+  connections.
   """
 
   use Ecto.Migration
@@ -14,6 +34,7 @@ defmodule Hydronite.Migrations do
 
   @type prefix :: Hydronite.prefix()
   @type table_name :: atom() | String.t()
+  @type outbox_name :: atom() | String.t()
 
   @type up_option :: {:prefix, prefix()}
   @type down_option :: {:prefix, prefix()} | {:drop_schema, boolean()}
@@ -51,6 +72,7 @@ defmodule Hydronite.Migrations do
     create_transactions_table(prefix)
     create_changes_table(prefix)
     create_triggers_table(prefix)
+    create_outboxes_table(prefix)
     create_helper_functions(prefix)
     create_set_transaction_defaults_trigger(prefix)
     create_capture_changes_procedure(prefix)
@@ -68,6 +90,7 @@ defmodule Hydronite.Migrations do
     drop_schema = Keyword.get(opts, :drop_schema, true)
 
     execute("DROP FUNCTION IF EXISTS \"#{prefix}\".capture_changes()")
+    execute("DROP TABLE IF EXISTS \"#{prefix}\".outboxes")
     execute("DROP TABLE IF EXISTS \"#{prefix}\".triggers")
     execute("DROP TYPE IF EXISTS \"#{prefix}\".trigger_mode")
     execute("DROP TABLE IF EXISTS \"#{prefix}\".changes")
@@ -190,6 +213,34 @@ defmodule Hydronite.Migrations do
     :ok
   end
 
+  @doc "Creates a named outbox cursor row starting at `(0, 0)`."
+  @spec create_outbox(name :: outbox_name(), opts :: list(up_option())) :: :ok
+  def create_outbox(name, opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+    outbox_name = require_outbox_name(name)
+
+    run_migration_query(
+      "INSERT INTO \"#{prefix}\".outboxes (name) VALUES ($1)",
+      [outbox_name]
+    )
+
+    :ok
+  end
+
+  @doc "Deletes a named outbox cursor row."
+  @spec drop_outbox(name :: outbox_name(), opts :: list(up_option())) :: :ok
+  def drop_outbox(name, opts \\ []) do
+    prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))
+    outbox_name = require_outbox_name(name)
+
+    run_migration_query(
+      "DELETE FROM \"#{prefix}\".outboxes WHERE name = $1",
+      [outbox_name]
+    )
+
+    :ok
+  end
+
   defp run_migration_query(sql, params) do
     execute(fn ->
       case repo().query(sql, params) do
@@ -225,6 +276,12 @@ defmodule Hydronite.Migrations do
     execute(
       "CREATE INDEX transactions_inserted_at_index ON \"#{prefix}\".transactions (inserted_at)"
     )
+
+    execute("""
+    CREATE INDEX transactions_outbox_roots_index
+    ON "#{prefix}".transactions (xact_id, id)
+    WHERE parent_id IS NULL
+    """)
   end
 
   defp create_changes_table(prefix) do
@@ -270,6 +327,19 @@ defmodule Hydronite.Migrations do
     CREATE UNIQUE INDEX triggers_table_index
     ON "#{prefix}".triggers (table_prefix, table_name)
     INCLUDE (primary_key_columns, excluded_columns, filtered_columns, store_changed_from, mode)
+    """)
+  end
+
+  defp create_outboxes_table(prefix) do
+    execute("""
+    CREATE TABLE "#{prefix}".outboxes (
+      name VARCHAR PRIMARY KEY,
+      last_xact_id xid8 NOT NULL DEFAULT '0'::xid8,
+      last_transaction_id BIGINT NOT NULL DEFAULT 0,
+      memo JSONB NOT NULL DEFAULT '{}'::jsonb,
+      inserted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
     """)
   end
 
@@ -517,6 +587,26 @@ defmodule Hydronite.Migrations do
 
   defp require_trigger_mode(other) do
     raise_argument_error("expected :capture or :ignore, got: #{inspect(other)}")
+  end
+
+  defp require_outbox_name(name) when is_atom(name) do
+    if name in [nil, true, false] do
+      raise_argument_error("expected a non-empty outbox name, got: #{inspect(name)}")
+    else
+      Atom.to_string(name)
+    end
+  end
+
+  defp require_outbox_name(name) when is_binary(name) do
+    if byte_size(name) > 0 do
+      name
+    else
+      raise_argument_error("expected a non-empty outbox name, got: #{inspect(name)}")
+    end
+  end
+
+  defp require_outbox_name(other) do
+    raise_argument_error("expected a non-empty outbox name, got: #{inspect(other)}")
   end
 
   @spec raise_argument_error(message :: String.t()) :: no_return()

@@ -1,6 +1,8 @@
 defmodule Hydronite.QueryTest do
   use Hydronite.DataCase, async: true
 
+  doctest Hydronite.Query
+
   alias Hydronite.Query
   alias Hydronite.Test.CompositeItem
   alias Hydronite.Test.Item

@@ -212,7 +212,7 @@ defmodule Hydronite.MigrationsTest do
         prefix: "hydronite_alt"
       )
 
-    [tx] = TestRepo.all(Query.transactions(prefix: "hydronite_alt", preload: true))
+    [tx] = TestRepo.all(Query.transactions(prefix: "hydronite_alt", preload: true), prepare: :unnamed)
     assert tx.meta == %{"source" => "alt"}
     assert [change] = tx.changes
     assert change.data["secret"] == "[FILTERED]"
@@ -261,7 +261,7 @@ defmodule Hydronite.MigrationsTest do
     [outer_tx, inner_tx] =
       Query.transactions(prefix: "default", preload: true)
       |> order_by([transaction: t], asc: t.id)
-      |> TestRepo.all()
+      |> TestRepo.all(prepare: :unnamed)
 
     assert Enum.map(outer_tx.changes, & &1.op) == [:insert, :update]
     refute Map.has_key?(hd(outer_tx.changes).data, "note")
@@ -796,12 +796,13 @@ defmodule Hydronite.MigrationsTest do
         meta: %{actor: "alt_host_wrapper"}
       )
 
-    assert TestRepo.one(Query.current_transaction(prefix: "hydronite_alt_full")) == nil
+    assert TestRepo.one(Query.current_transaction(prefix: "hydronite_alt_full"), prepare: :unnamed) ==
+             nil
 
     roots =
       Query.roots(prefix: "hydronite_alt_full")
       |> order_by([transaction: t], asc: t.id)
-      |> TestRepo.all()
+      |> TestRepo.all(prepare: :unnamed)
 
     assert [alt_root] = roots
     assert alt_root.meta == %{"actor" => "alt_root"}
@@ -809,7 +810,7 @@ defmodule Hydronite.MigrationsTest do
     [tree] =
       alt_root.id
       |> Query.tree(prefix: "hydronite_alt_full", preload: true)
-      |> TestRepo.all()
+      |> TestRepo.all(prepare: :unnamed)
       |> Query.nest()
 
     assert Enum.map(tree.changes, & &1.data["title"]) == ["first", "second"]
@@ -820,7 +821,7 @@ defmodule Hydronite.MigrationsTest do
     alt_item_changes =
       item
       |> Query.changes(prefix: "hydronite_alt_full", preload: true)
-      |> TestRepo.all()
+      |> TestRepo.all(prepare: :unnamed)
 
     assert Enum.map(alt_item_changes, &{&1.op, &1.transaction.meta["actor"]}) == [
              {:insert, "alt_root"},
@@ -902,7 +903,8 @@ defmodule Hydronite.MigrationsTest do
                   {:error, _cs} -> {:error, :duplicate_changeset}
                 end
               end,
-              meta: %{step: "unique_changeset_abort"}
+              meta: %{step: "unique_changeset_abort"},
+              savepoint: true
             )
 
           {:ok, TestRepo.insert!(%UniqueItem{code: "uniq-2"})}
@@ -1018,7 +1020,7 @@ defmodule Hydronite.MigrationsTest do
         meta: %{actor: "admin"}
       )
 
-    [tx] = TestRepo.all(Query.transactions(preload: true))
+    [tx] = TestRepo.all(Query.transactions(preload: true), prepare: :unnamed)
     assert tx.meta == %{"actor" => "admin", "custom_schema" => true}
     assert [change] = tx.changes
     assert change.table_name == "audit_items"
@@ -1028,5 +1030,76 @@ defmodule Hydronite.MigrationsTest do
     assert schema_row_count == 1
 
     Ecto.Migrator.down(TestRepo, 20_261_129_000_030, AuditLogDefaultPrefixMigration, log: false)
+  end
+
+  defmodule OutboxMigration do
+    use Ecto.Migration
+
+    @spec up() :: :ok
+    def up do
+      :ok = Hydronite.Migrations.up(prefix: "hydronite_outbox_mig")
+      :ok = Hydronite.Migrations.create_outbox(:webhook, prefix: "hydronite_outbox_mig")
+      :ok = Hydronite.Migrations.create_outbox("search_index", prefix: "hydronite_outbox_mig")
+      :ok = Hydronite.Migrations.create_outbox("a", prefix: "hydronite_outbox_mig")
+      :ok
+    end
+
+    @spec down() :: :ok
+    def down do
+      :ok = Hydronite.Migrations.drop_outbox(:webhook, prefix: "hydronite_outbox_mig")
+      :ok = Hydronite.Migrations.drop_outbox("search_index", prefix: "hydronite_outbox_mig")
+      :ok = Hydronite.Migrations.drop_outbox("a", prefix: "hydronite_outbox_mig")
+      :ok = Hydronite.Migrations.down(prefix: "hydronite_outbox_mig")
+      :ok
+    end
+  end
+
+  test "create_outbox/2 and drop_outbox/2 manage outboxes and validate names" do
+    on_exit(fn ->
+      TestRepo.query!("DROP SCHEMA IF EXISTS hydronite_outbox_mig CASCADE")
+      TestRepo.query!("DELETE FROM schema_migrations WHERE version >= 20261129000000")
+    end)
+
+    assert_raise ArgumentError, ~r/expected a non-empty outbox name/, fn ->
+      Hydronite.Migrations.create_outbox("")
+    end
+
+    assert_raise ArgumentError, ~r/expected a non-empty outbox name/, fn ->
+      Hydronite.Migrations.create_outbox(nil)
+    end
+
+    assert_raise ArgumentError, ~r/expected a non-empty outbox name/, fn ->
+      Hydronite.Migrations.create_outbox(true)
+    end
+
+    assert_raise ArgumentError, ~r/expected a non-empty outbox name/, fn ->
+      Hydronite.Migrations.create_outbox(false)
+    end
+
+    assert_raise ArgumentError, ~r/expected a non-empty outbox name/, fn ->
+      Hydronite.Migrations.drop_outbox(123)
+    end
+
+    Ecto.Migrator.up(TestRepo, 20_261_129_000_040, OutboxMigration, log: false)
+
+    assert %Hydronite.Outbox{name: "webhook", last_xact_id: 0, last_transaction_id: 0, memo: %{}} =
+             TestRepo.one!(Query.outbox(:webhook, prefix: "hydronite_outbox_mig"), prepare: :unnamed)
+
+    assert %Hydronite.Outbox{name: "search_index"} =
+             TestRepo.one!(Query.outbox("search_index", prefix: "hydronite_outbox_mig"),
+               prepare: :unnamed
+             )
+
+    assert %Hydronite.Outbox{name: "a"} =
+             TestRepo.one!(Query.outbox("a", prefix: "hydronite_outbox_mig"), prepare: :unnamed)
+
+    Ecto.Migrator.down(TestRepo, 20_261_129_000_040, OutboxMigration, log: false)
+
+    %{rows: [[exists?]]} =
+      TestRepo.query!(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'hydronite_outbox_mig')"
+      )
+
+    refute exists?
   end
 end

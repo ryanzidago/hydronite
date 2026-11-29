@@ -41,7 +41,9 @@
            [
              ignore: [
                {Hydronite.Transaction, :xact_id},
-               {Hydronite.Change, :xact_id}
+               {Hydronite.Change, :xact_id},
+               {Hydronite.Outbox, :last_xact_id},
+               {Hydronite.Outbox, :last_transaction_id}
              ]
            ]},
           {Bylaw.Credo.Check.Ecto.PreferDateTimeOverDate, []},

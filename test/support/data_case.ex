@@ -65,7 +65,8 @@ defmodule Hydronite.DataCase do
         custom_app.composite_items,
         public.no_pk_items,
         public.ignored_items,
-        hydronite.transactions
+        hydronite.transactions,
+        hydronite.outboxes
       RESTART IDENTITY CASCADE
       """)
 
