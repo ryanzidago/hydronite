@@ -798,7 +798,8 @@ defmodule Hydronite do
   defp require_filter(other) do
     # credo:reason Invalid filter options are developer configuration mistakes.
     # credo:disable-for-next-line Bylaw.Credo.Check.Elixir.NoRaise
-    raise ArgumentError, "expected :filter to be a 1-arity function or nil, got: #{inspect(other)}"
+    raise ArgumentError,
+          "expected :filter to be a 1-arity function or nil, got: #{inspect(other)}"
   end
 
   defp encode_override_mode(:capture), do: "capture"

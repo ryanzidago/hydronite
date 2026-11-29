@@ -212,7 +212,9 @@ defmodule Hydronite.MigrationsTest do
         prefix: "hydronite_alt"
       )
 
-    [tx] = TestRepo.all(Query.transactions(prefix: "hydronite_alt", preload: true), prepare: :unnamed)
+    [tx] =
+      TestRepo.all(Query.transactions(prefix: "hydronite_alt", preload: true), prepare: :unnamed)
+
     assert tx.meta == %{"source" => "alt"}
     assert [change] = tx.changes
     assert change.data["secret"] == "[FILTERED]"
@@ -796,7 +798,9 @@ defmodule Hydronite.MigrationsTest do
         meta: %{actor: "alt_host_wrapper"}
       )
 
-    assert TestRepo.one(Query.current_transaction(prefix: "hydronite_alt_full"), prepare: :unnamed) ==
+    assert TestRepo.one(Query.current_transaction(prefix: "hydronite_alt_full"),
+             prepare: :unnamed
+           ) ==
              nil
 
     roots =
@@ -1083,7 +1087,9 @@ defmodule Hydronite.MigrationsTest do
     Ecto.Migrator.up(TestRepo, 20_261_129_000_040, OutboxMigration, log: false)
 
     assert %Hydronite.Outbox{name: "webhook", last_xact_id: 0, last_transaction_id: 0, memo: %{}} =
-             TestRepo.one!(Query.outbox(:webhook, prefix: "hydronite_outbox_mig"), prepare: :unnamed)
+             TestRepo.one!(Query.outbox(:webhook, prefix: "hydronite_outbox_mig"),
+               prepare: :unnamed
+             )
 
     assert %Hydronite.Outbox{name: "search_index"} =
              TestRepo.one!(Query.outbox("search_index", prefix: "hydronite_outbox_mig"),

@@ -1,0 +1,41 @@
+[[pre-start]]
+mise = "mise trust -q && mise install -q"
+
+[[pre-start]]
+env = """
+  if [ -f "{{ worktree_path }}/scripts/worktree-env.sh" ]; then
+    sh "{{ worktree_path }}/scripts/worktree-env.sh" "{{ worktree_path }}" "{{ branch | sanitize_db }}"
+  fi
+"""
+
+[[pre-start]]
+copy = """
+  from={{ base_worktree_path or primary_worktree_path }}
+  for p in {{ worktree_path }} "$from" {{ primary_worktree_path }}; do
+    if [ -f "$p/scripts/worktree-copy-caches.sh" ]; then
+      exec sh "$p/scripts/worktree-copy-caches.sh" "{{ worktree_path }}" "$from"
+    fi
+  done
+"""
+setup = "mise run setup"
+
+[[pre-start]]
+prepare = "mise run worktree:prepare"
+
+[pre-remove]
+drop-dbs = """
+  for p in {{ primary_worktree_path }} $(git worktree list --porcelain | sed -n 's/^worktree //p'); do
+    [ -f "$p/scripts/worktree-drop-dbs.sh" ] && exec mise exec -- sh "$p/scripts/worktree-drop-dbs.sh" "{{ worktree_path }}"
+  done
+"""
+
+[post-merge]
+push = '[ "{{ target }}" != main ] || git -C "{{ target_worktree_path }}" push origin main'
+delete-remote = """
+  if [ "{{ branch }}" != main ] && [ "{{ branch }}" != "{{ target }}" ]; then
+    remote_sha=$(git -C "{{ primary_worktree_path }}" ls-remote --heads origin "refs/heads/{{ branch }}" 2>/dev/null | awk '{print $1}')
+    if [ -n "$remote_sha" ] && git -C "{{ primary_worktree_path }}" merge-base --is-ancestor "$remote_sha" "refs/heads/{{ target }}" 2>/dev/null; then
+      git -C "{{ primary_worktree_path }}" push origin ":refs/heads/{{ branch }}" "--force-with-lease=refs/heads/{{ branch }}:$remote_sha" >/dev/null 2>&1 || true
+    fi
+  fi
+"""

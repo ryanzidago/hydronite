@@ -1,5 +1,30 @@
+# Worktrunk worktrees and per-worktree env
+/.worktrees/
+/.worktree.env
+/.worktree.env.tmp
+
+# Project-local agent state (Claude Code, Codex, Antigravity, Pi)
+/.claude-home/*
+!/.claude-home/.gitignore
+/.codex-home/*
+!/.codex-home/.gitignore
+/.agy-home/*
+!/.agy-home/.gitignore
+/.pi-home/*
+!/.pi-home/.gitignore
+/.claude/settings.local.json
+
+# Project-local Elixir/Mix state, PostgreSQL cluster, and fuzz corpus
+/mise.local.toml
+/.postgres/
+/.mix/
+/.hex/
+/.ex_fuzz/*
+!/.ex_fuzz/.gitkeep
+
 /_build
 /deps
 *.ez
 erl_crash.dump
 /priv/plts
+.DS_Store

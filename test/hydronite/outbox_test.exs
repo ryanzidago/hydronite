@@ -11,7 +11,9 @@ defmodule Hydronite.OutboxTest do
   test "Outbox changeset/2 and advance_changeset/3 validate cursors and memo" do
     outbox = %Outbox{name: "webhooks", last_xact_id: 0, last_transaction_id: 0, memo: %{}}
 
-    valid = Outbox.changeset(outbox, %{last_xact_id: 10, last_transaction_id: 4, memo: %{"k" => 1}})
+    valid =
+      Outbox.changeset(outbox, %{last_xact_id: 10, last_transaction_id: 4, memo: %{"k" => 1}})
+
     assert valid.valid?
 
     neg_xact = Outbox.changeset(outbox, %{last_xact_id: -1})
@@ -100,8 +102,14 @@ defmodule Hydronite.OutboxTest do
     end)
 
     assert Enum.empty?(TestRepo.all(Query.outbox_queue(feed_outbox)))
-    assert Enum.count(TestRepo.all(Query.outbox_queue(feed_outbox, min_age: 0, committed_only: false))) == 3
-    assert Enum.count(TestRepo.all(Query.outbox_queue(feed_outbox, min_age: false, committed_only: false))) == 3
+
+    assert Enum.count(
+             TestRepo.all(Query.outbox_queue(feed_outbox, min_age: 0, committed_only: false))
+           ) == 3
+
+    assert Enum.count(
+             TestRepo.all(Query.outbox_queue(feed_outbox, min_age: false, committed_only: false))
+           ) == 3
 
     [first_tx] = TestRepo.all(Query.outbox_queue(feed_outbox, committed_only: false, limit: 1))
     assert first_tx.meta == %{"seq" => 1}
@@ -113,7 +121,9 @@ defmodule Hydronite.OutboxTest do
       |> TestRepo.update!()
 
     remaining =
-      TestRepo.all(Query.outbox_queue(feed_outbox, committed_only: false, limit: nil, preload: false))
+      TestRepo.all(
+        Query.outbox_queue(feed_outbox, committed_only: false, limit: nil, preload: false)
+      )
 
     assert Enum.map(remaining, & &1.meta["seq"]) == [2, 3]
     assert match?(%Ecto.Association.NotLoaded{}, hd(remaining).changes)
@@ -184,7 +194,9 @@ defmodule Hydronite.OutboxTest do
     assert Enum.map(done, & &1.id) == [tx_a.id]
 
     assert Enum.empty?(TestRepo.all(Query.outbox_done(committed_only: false, min_age: 60)))
-    assert Enum.map(TestRepo.all(Query.outbox_done(committed_only: false, min_age: 0)), & &1.id) == [tx_a.id]
+
+    assert Enum.map(TestRepo.all(Query.outbox_done(committed_only: false, min_age: 0)), & &1.id) ==
+             [tx_a.id]
 
     {deleted, nil} = TestRepo.delete_all(Query.outbox_done(committed_only: false))
     assert deleted == 1

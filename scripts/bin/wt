@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+real=$(mise -C "$(dirname "$0")" which wt)
+
+dir=. sub= create= base=
+skip=
+for arg in "$@"; do
+  if [ -n "$skip" ]; then
+    [ "$skip" = C ] && dir=$arg
+    skip=
+    continue
+  fi
+  case $arg in
+    --) break ;;
+    -C) skip=C ;;
+    --config | --config-set) skip=value ;;
+    --create | -c) create=1 ;;
+    --base | --base=* | -b | -b?*) base=1 ;;
+    -*) ;;
+    *) [ -n "$sub" ] || sub=$arg ;;
+  esac
+done
+
+if [ "$sub" = switch ] && [ -n "$create" ] && [ -z "$base" ]; then
+  from=$(git -C "$dir" branch --show-current)
+  [ -n "$from" ] || from=$(git -C "$dir" rev-parse HEAD)
+  base_inserted_after_subcommand=
+  for arg in "$@"; do
+    shift
+    set -- "$@" "$arg"
+    if [ -z "$base_inserted_after_subcommand" ] && [ "$arg" = switch ]; then
+      set -- "$@" --base "$from"
+      base_inserted_after_subcommand=1
+    fi
+  done
+fi
+
+exec "$real" "$@"

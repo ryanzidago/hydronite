@@ -1,0 +1,89 @@
+#!/bin/sh
+set -eu
+
+self_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+repo_dir=$(CDPATH= cd -- "$self_dir/../.." && pwd)
+common_root=$(dirname "$(git -C "$repo_dir" rev-parse --path-format=absolute --git-common-dir)")
+
+real=
+cleaned_path=
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || dir=.
+  resolved=$(CDPATH= cd -- "$dir" 2>/dev/null && pwd || true)
+  if [ "$resolved" = "$self_dir" ]; then
+    continue
+  fi
+  cleaned_path="${cleaned_path:+$cleaned_path:}$dir"
+  if [ -z "$real" ] && [ -x "$dir/agy" ] && [ ! -d "$dir/agy" ]; then
+    real="$dir/agy"
+  fi
+done
+IFS=$old_ifs
+export PATH="$cleaned_path"
+
+if [ -z "$real" ]; then
+  echo "agy: real agy binary not found on PATH outside $self_dir" >&2
+  exit 127
+fi
+
+has_settings=
+is_help=
+sub=
+skip=
+for arg in "$@"; do
+  if [ -n "$skip" ]; then
+    skip=
+    continue
+  fi
+  case $arg in
+    --) break ;;
+    -h | --help) is_help=1 ;;
+    --settings)
+      has_settings=1
+      skip=1
+      ;;
+    --settings=*) has_settings=1 ;;
+    --add-dir | --agent | --conversation | -r | --resume | --effort | --input-format | --json-schema | --log-file | --mode | --model | --output-format | -p | --print | --prompt | -i | --prompt-interactive | --print-timeout | --project)
+      skip=1
+      ;;
+    -*) ;;
+    *) [ -n "$sub" ] || sub=$arg ;;
+  esac
+done
+
+is_subcommand=
+case $sub in
+  acp | agent | agents | changelog | help | install | mcp | mic-serve | models | plugin | plugins | remote-control | update)
+    is_subcommand=1
+    ;;
+esac
+
+if [ -z "$has_settings" ] && [ -z "$is_help" ] && [ -z "$is_subcommand" ]; then
+  repo_settings="$repo_dir/.agents/settings.json"
+  agy_home="${AGY_HOME:-$common_root/.agy-home}"
+  local_settings="$agy_home/settings.json"
+  mkdir -p "$agy_home"
+
+  if [ -f "$repo_settings" ] && [ -f "$local_settings" ]; then
+    merged=$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    base = json.load(f)
+with open(sys.argv[2]) as f:
+    override = json.load(f)
+if not isinstance(base, dict) or not isinstance(override, dict):
+    sys.exit("agy: settings files must contain a JSON object")
+base.update(override)
+print(json.dumps(base, separators=(",", ":")))
+' "$repo_settings" "$local_settings")
+    set -- --settings "$merged" "$@"
+  elif [ -f "$repo_settings" ]; then
+    set -- --settings "$repo_settings" "$@"
+  elif [ -f "$local_settings" ]; then
+    set -- --settings "$local_settings" "$@"
+  fi
+fi
+
+exec "$real" "$@"

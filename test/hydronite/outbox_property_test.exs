@@ -10,7 +10,8 @@ defmodule Hydronite.OutboxPropertyTest do
 
   test "process/4 and purge/2 preserve order, exact-once delivery, trees, and watermarks" do
     check all(
-            root_specs <- StreamData.list_of(StreamData.integer(0..2), min_length: 1, max_length: 8),
+            root_specs <-
+              StreamData.list_of(StreamData.integer(0..2), min_length: 1, max_length: 8),
             limit <- StreamData.integer(1..5),
             chunk <- StreamData.integer(1..4),
             load_tree <- StreamData.boolean(),
@@ -18,7 +19,8 @@ defmodule Hydronite.OutboxPropertyTest do
               StreamData.list_of(StreamData.member_of([:cont, :halt_none, :halt_partial]),
                 max_length: 6
               ),
-            extra_progress <- StreamData.list_of(StreamData.integer(0..8), min_length: 0, max_length: 2),
+            extra_progress <-
+              StreamData.list_of(StreamData.integer(0..8), min_length: 0, max_length: 2),
             max_runs: 40
           ) do
       TestRepo.query!(

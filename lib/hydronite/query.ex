@@ -308,7 +308,11 @@ defmodule Hydronite.Query do
   defp maybe_filter_committed_only(query, opts) do
     case Keyword.get(opts, :committed_only, true) do
       true ->
-        where(query, [transaction: t], t.xact_id < fragment("pg_snapshot_xmin(pg_current_snapshot())"))
+        where(
+          query,
+          [transaction: t],
+          t.xact_id < fragment("pg_snapshot_xmin(pg_current_snapshot())")
+        )
 
       false ->
         query

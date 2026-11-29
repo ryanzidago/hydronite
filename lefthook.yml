@@ -1,0 +1,4 @@
+pre-push:
+  commands:
+    qa:
+      run: mise run qa

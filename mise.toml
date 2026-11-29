@@ -1,0 +1,66 @@
+[settings]
+activate_aggressive = true
+
+[tools]
+worktrunk = "0.83.0"
+lefthook = "2.2.3"
+"conda:git" = "2.56.1"
+pi = "1.6.1"
+erlang = "29.1.3"
+elixir = "1.20.5-otp-29"
+postgres = "17.12"
+gh = "2.106.0"
+
+[env]
+WORKTRUNK_WORKTREE_PATH = "{{ '{{ repo_path }}/.worktrees/{{ branch | sanitize }}' }}"
+CODEX_HOME = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.codex-home"
+CLAUDE_CONFIG_DIR = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.claude-home"
+AGY_HOME = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.agy-home"
+PI_CODING_AGENT_DIR = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.pi-home"
+MIX_HOME = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.mix"
+HEX_HOME = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.hex"
+MIX_ARCHIVES = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.mix/archives"
+EX_FUZZ_CORPUS_DIR = "{{ exec(command='git rev-parse --path-format=absolute --git-common-dir') | dirname }}/.ex_fuzz/corpus"
+PGPORT = "55433"
+_.path = ["{{ config_root }}/scripts/bin"]
+_.file = ".worktree.env"
+
+[tasks.setup]
+description = "Prepare shared tooling, agent state, and Git hooks."
+quiet = true
+run = [
+  "mkdir -p \"$CODEX_HOME\" \"$CLAUDE_CONFIG_DIR\" \"$AGY_HOME\" \"$PI_CODING_AGENT_DIR\" \"$MIX_HOME\" \"$HEX_HOME\" \"$EX_FUZZ_CORPUS_DIR\"",
+  "mix local.hex --force --if-missing",
+  "mix local.rebar --force --if-missing",
+  "lefthook install pre-push",
+]
+
+[tasks."db:start"]
+description = "Start the project-local Postgres instance on port 55433."
+quiet = true
+run = "sh scripts/db.sh start"
+
+[tasks."db:stop"]
+description = "Stop the project-local Postgres instance."
+run = "sh scripts/db.sh stop"
+
+[tasks."worktree:prepare"]
+description = "Prepare a worktree with dependencies, compiled artifacts, and test database."
+depends = ["db:start"]
+quiet = true
+run = "mix deps.get && mix compile && MIX_ENV=test mix do compile + ecto.create --quiet + ecto.migrate --quiet"
+
+[tasks.test]
+description = "Run the ExUnit, doctest, property, and fuzz test suite."
+depends = ["db:start"]
+run = "MIX_ENV=test mix test"
+
+[tasks.qa]
+description = "Run formatting, compiler warning checks, tests, Credo, and Dialyzer."
+depends = ["db:start"]
+run = "mix format --check-formatted && MIX_ENV=test mix compile --warnings-as-errors && MIX_ENV=test mix test && mix credo --strict && mix dialyzer --format short"
+
+[tasks.fuzz]
+description = "Run all ExFuzz fuzz targets."
+depends = ["db:start"]
+run = "MIX_ENV=test mix fuzz"

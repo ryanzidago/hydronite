@@ -1,0 +1,13 @@
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[agents]
+default_subagent_model = "gpt-6.1-terra"
+default_subagent_reasoning_effort = "low"
+
+[features]
+apps = false
+plugins = false
+hooks = true
+multi_agent_v2 = true
+wake_on_agent_messages = true
