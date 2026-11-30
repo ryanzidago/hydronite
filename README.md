@@ -311,7 +311,7 @@ import Ecto.Query
 
 Hydronite.Query.roots(preload: true)
 |> where(
-  [t],
+  [transaction: t],
   fragment(
     "?.organisation_id = ? AND ?.app_actor_id = ?",
     t,
@@ -320,11 +320,16 @@ Hydronite.Query.roots(preload: true)
     ^actor.id
   )
 )
-|> order_by([t], desc: t.inserted_at)
+|> order_by([transaction: t], desc: t.inserted_at)
 |> MyApp.Repo.all()
 ```
 
 Hydronite reserves unprefixed generic column names for future releases. Namespace bespoke columns (such as `app_actor_id`, or clear domain identifiers like `organisation_id`) to avoid column-name collisions on future upgrades, or use expression indexes directly on `meta` and `data` when you only need faster PostgreSQL queries.
+
+## Guides
+
+- [Outbox Delivery & Retention](guides/outbox_and_retention.md) — delivering batches with `Hydronite.process/4`, pruning old history with `Hydronite.purge/2`, and testing in `Ecto.Adapters.SQL.Sandbox`.
+- [Testing, Factories & Savepoints](guides/testing_and_factories.md) — bypassing capture in factories (`Hydronite.without_capture/3`), bulk overrides (`Hydronite.override_mode/2`), and partial rollback (`savepoint: true`).
 
 ## Acknowledgements & License
 

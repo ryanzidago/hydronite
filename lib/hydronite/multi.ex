@@ -11,6 +11,26 @@ defmodule Hydronite.Multi do
   instead of manual inserts guarantees every nested step attributes its own
   metadata, optionally evaluates dynamic metadata from earlier steps, and
   restores the parent transaction ID on exit.
+
+  ## Example
+
+  ```elixir
+  multi =
+    Ecto.Multi.new()
+    |> Ecto.Multi.insert(:order, Order.changeset(attrs))
+    |> Hydronite.Multi.transact(
+      :reserve_stock,
+      fn repo, %{order: order} ->
+        repo.update(Product.reserve(order.product_id, order.quantity))
+      end,
+      meta: fn %{order: order} -> %{action: "reserve_stock", order_id: order.id} end
+    )
+    |> Hydronite.Multi.put_meta(:tag_total, fn %{order: order} ->
+      %{total_cents: order.total_cents}
+    end)
+
+  Hydronite.transact(MyApp.Repo, multi, meta: %{actor_id: actor.id, action: "place_order"})
+  ```
   """
 
   alias Ecto.Multi

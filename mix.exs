@@ -88,7 +88,35 @@ defmodule Hydronite.MixProject do
     [
       main: "readme",
       source_ref: "main",
-      extras: ["README.md", "LICENSE", "NOTICE"]
+      extras: [
+        "README.md",
+        "guides/outbox_and_retention.md",
+        "guides/testing_and_factories.md",
+        "LICENSE",
+        "NOTICE"
+      ],
+      groups_for_extras: [
+        Guides: [
+          "guides/outbox_and_retention.md",
+          "guides/testing_and_factories.md"
+        ],
+        Legal: ["LICENSE", "NOTICE"]
+      ],
+      groups_for_modules: [
+        Core: [
+          Hydronite,
+          Hydronite.Multi,
+          Hydronite.Query
+        ],
+        Schemas: [
+          Hydronite.Transaction,
+          Hydronite.Change,
+          Hydronite.Outbox
+        ],
+        Migrations: [
+          Hydronite.Migrations
+        ]
+      ]
     ]
   end
 

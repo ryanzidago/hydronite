@@ -142,6 +142,36 @@ defmodule Hydronite.Migrations do
   by default). Blocking `TRUNCATE` while capture is enabled ensures table rows
   cannot be wiped without an audit record; use `Hydronite.without_capture/3` or
   `Hydronite.override_mode/2` when intentional truncation is required.
+
+  ## Options
+
+  - `:prefix` — PostgreSQL schema where Hydronite lives (defaults to `"hydronite"`).
+  - `:table_prefix` — PostgreSQL schema containing `table` (defaults to `"public"`).
+  - `:primary_key_columns` — list of primary key column names as strings
+    (defaults to `["id"]`; pass `[]` for keyless tables or multiple column
+    names for composite keys).
+  - `:excluded_columns` — columns omitted from `data`, `changed`, and
+    `changed_from` (defaults to `[]`).
+  - `:filtered_columns` — columns stored as `"[FILTERED]"` in `data` and
+    `changed_from` (defaults to `[]`).
+  - `:store_changed_from` — `true` (default) to record prior values on `UPDATE`,
+    or `false` to leave `changed_from` as `NULL`.
+  - `:mode` — `:capture` (default) or `:ignore`.
+
+  ## Examples
+
+  ```elixir
+  Hydronite.Migrations.create_trigger(:users,
+    filtered_columns: ["password_hash", "totp_secret"],
+    excluded_columns: ["updated_at"]
+  )
+
+  Hydronite.Migrations.create_trigger(:order_items,
+    table_prefix: "billing",
+    primary_key_columns: ["order_id", "line_no"],
+    store_changed_from: false
+  )
+  ```
   """
   @spec create_trigger(table :: table_name(), opts :: list(trigger_option())) :: :ok
   def create_trigger(table, opts \\ []) do
@@ -220,7 +250,23 @@ defmodule Hydronite.Migrations do
     :ok
   end
 
-  @doc "Updates one configuration field for an existing table trigger."
+  @doc """
+  Updates one configuration field for an existing table trigger.
+
+  Accepts `:prefix` and `:table_prefix` in `opts`.
+
+  ## Example
+
+  ```elixir
+  Hydronite.Migrations.put_trigger_config(
+    :users,
+    :filtered_columns,
+    ["password_hash", "totp_secret", "recovery_codes"]
+  )
+
+  Hydronite.Migrations.put_trigger_config(:events, :store_changed_from, false)
+  ```
+  """
   @spec put_trigger_config(
           table :: table_name(),
           key :: trigger_config_key(),
@@ -257,7 +303,15 @@ defmodule Hydronite.Migrations do
     :ok
   end
 
-  @doc "Creates a named outbox cursor row starting at `(0, 0)`."
+  @doc """
+  Creates a named outbox cursor row starting at `(0, 0)`.
+
+  ## Example
+
+  ```elixir
+  Hydronite.Migrations.create_outbox(:webhooks)
+  ```
+  """
   @spec create_outbox(name :: outbox_name(), opts :: list(up_option())) :: :ok
   def create_outbox(name, opts \\ []) do
     prefix = Prefix.require_valid(Keyword.get(opts, :prefix, Prefix.default_prefix()))

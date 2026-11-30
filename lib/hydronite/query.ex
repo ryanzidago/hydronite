@@ -63,6 +63,16 @@ defmodule Hydronite.Query do
 
   Use this to paginate a top-level activity feed before loading full nested
   trees with `tree/2`.
+
+  ```elixir
+  import Ecto.Query
+
+  Hydronite.Query.roots()
+  |> where([transaction: t], fragment("?->>'action' = ?", t.meta, "refund_order"))
+  |> order_by([transaction: t], desc: t.inserted_at)
+  |> limit(20)
+  |> MyApp.Repo.all()
+  ```
   """
   @spec roots(opts :: list(query_option())) :: Ecto.Query.t()
   def roots(opts \\ []) when is_list(opts) do
@@ -75,6 +85,20 @@ defmodule Hydronite.Query do
   Selects all audited transactions belonging to the given root transaction ID or
   IDs, ordered by `id` ascending. Pass the result to `nest/1` to build
   parent/child trees.
+
+  ```elixir
+  root_ids =
+    Hydronite.Query.roots()
+    |> Ecto.Query.select([transaction: t], t.id)
+    |> Ecto.Query.limit(20)
+    |> MyApp.Repo.all()
+
+  trees =
+    root_ids
+    |> Hydronite.Query.tree(preload: true)
+    |> MyApp.Repo.all()
+    |> Hydronite.Query.nest()
+  ```
   """
   @spec tree(
           root_ids :: Transaction.id() | list(Transaction.id()),
@@ -126,6 +150,13 @@ defmodule Hydronite.Query do
   @doc """
   Selects the currently active innermost scope for the running transaction or
   savepoint. Returns no rows outside a scope.
+
+  ```elixir
+  Hydronite.transact(MyApp.Repo, fn ->
+    current = MyApp.Repo.one(Hydronite.Query.current_transaction(preload: true))
+    {:ok, current}
+  end)
+  ```
   """
   @spec current_transaction(opts :: list(query_option())) :: Ecto.Query.t()
   def current_transaction(opts \\ []) when is_list(opts) do
@@ -145,6 +176,15 @@ defmodule Hydronite.Query do
   Selects all `Hydronite.Change` rows for an Ecto schema struct, ordered by `id`
   ascending by default. Pass `preload: true` to preload each change's exact
   innermost `transaction`.
+
+  ```elixir
+  import Ecto.Query
+
+  order
+  |> Hydronite.Query.changes(preload: true, order_by: [desc: :id])
+  |> where([change: c], c.op == :update and "status" in c.changed)
+  |> MyApp.Repo.all()
+  ```
   """
   @spec changes(record :: Ecto.Schema.t(), opts :: list(changes_option())) :: Ecto.Query.t()
   def changes(record, opts \\ []) when is_struct(record) and is_list(opts) do
@@ -198,6 +238,18 @@ defmodule Hydronite.Query do
   Pass the resulting root IDs to `tree/2 |> nest/1` to load each root's full
   nested transaction tree. Defaults to `preload: true`, `limit: 100`,
   `committed_only: true`, and `min_age: nil`.
+
+  Pass `committed_only: false` when querying inside an uncommitted
+  `Ecto.Adapters.SQL.Sandbox` test transaction:
+
+  ```elixir
+  outbox = MyApp.Repo.one!(Hydronite.Query.outbox(:webhooks))
+
+  pending_roots =
+    outbox
+    |> Hydronite.Query.outbox_queue(limit: 50, committed_only: false)
+    |> MyApp.Repo.all()
+  ```
   """
   @spec outbox_queue(outbox :: Outbox.t(), opts :: list(outbox_queue_option())) :: Ecto.Query.t()
   def outbox_queue(outbox, opts \\ []) when is_struct(outbox, Outbox) and is_list(opts) do

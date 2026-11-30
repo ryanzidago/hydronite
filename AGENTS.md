@@ -11,5 +11,5 @@ Nested-transaction PostgreSQL audit trails for Elixir and Ecto.
 ## Code, docs, and verification
 
 - Document what a module or function does, why it exists, its known limitations, and operational checklists in `@moduledoc` / `@doc` with executable `iex>` doctests wired into ExUnit tests. Never put code comments in Elixir files outside `# credo:` and `# async:` directives (`Bylaw.Credo.Check.Elixir.NoComments`).
-- Keep `mise run qa` clean (`mix format --check-formatted`, `--warnings-as-errors`, `mix test`, `mix credo --strict`, `mix dialyzer --format short`).
+- Keep `mise run qa` clean (`mix format --check-formatted`, `--warnings-as-errors`, `mix docs --warnings-as-errors`, `mix test`, `mix credo --strict`, `mix dialyzer --format short`).
 - Maintain 100.0% Muta mutation score (`MIX_ENV=test mix mutate <file> --test <test_file>`) on library modules.

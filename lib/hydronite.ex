@@ -158,6 +158,46 @@ defmodule Hydronite do
     function in a PostgreSQL savepoint. Not supported with `%Ecto.Multi{}`.
   - `:prefix` — PostgreSQL schema where Hydronite lives (defaults to `"hydronite"`).
   - `:timeout` — passed to `repo.transact/2` for outermost transactions.
+
+  ## Examples
+
+  Nested partial rollback with `savepoint: true`:
+
+  ```elixir
+  Hydronite.transact(
+    MyApp.Repo,
+    fn ->
+      {:ok, order} = MyApp.Repo.insert(Order.changeset(attrs))
+
+      promo =
+        case Hydronite.transact(
+               MyApp.Repo,
+               fn -> MyApp.PromoCode.redeem(order, promo_code) end,
+               savepoint: true,
+               meta: %{action: "redeem_promo", code: promo_code}
+             ) do
+          {:ok, redemption} -> {:applied, redemption}
+          {:error, reason} -> {:skipped, reason}
+        end
+
+      {:ok, %{order: order, promo: promo}}
+    end,
+    meta: %{actor_id: actor.id, action: "place_order"}
+  )
+  ```
+
+  Running an `Ecto.Multi` pipeline:
+
+  ```elixir
+  multi =
+    Ecto.Multi.new()
+    |> Ecto.Multi.insert(:order, Order.changeset(attrs))
+    |> Hydronite.Multi.transact(:restock, fn repo, %{order: order} ->
+      repo.update(Product.reserve(order.product_id, order.quantity))
+    end, meta: %{action: "reserve_stock"})
+
+  Hydronite.transact(MyApp.Repo, multi, meta: %{action: "place_order"})
+  ```
   """
   @spec transact(
           repo :: repo(),
@@ -232,6 +272,22 @@ defmodule Hydronite do
   Use this when outcome metadata (such as counts or derived identifiers) is only
   known after part of the transaction has run. Returns
   `{:error, :no_active_transaction}` when called outside any `transact/3`.
+
+  ## Example
+
+  ```elixir
+  Hydronite.transact(
+    MyApp.Repo,
+    fn ->
+      with {:ok, order} <- MyApp.Repo.insert(Order.changeset(attrs)),
+           {:ok, charge_id} <- MyApp.Payments.charge(order),
+           {:ok, _tx} <- Hydronite.put_meta(MyApp.Repo, %{charge_id: charge_id}) do
+        {:ok, order}
+      end
+    end,
+    meta: %{action: "checkout"}
+  )
+  ```
   """
   @spec put_meta(repo :: repo(), meta :: meta(), opts :: list(prefix_option())) ::
           {:ok, Transaction.t()} | {:error, :no_active_transaction}
@@ -255,6 +311,16 @@ defmodule Hydronite do
   Returns the changes captured so far in the currently active audited transaction.
 
   Returns `{:error, :no_active_transaction}` when called outside any `transact/3`.
+
+  ## Example
+
+  ```elixir
+  Hydronite.transact(MyApp.Repo, fn ->
+    {:ok, order} = MyApp.Repo.update(Order.mark_refunded(order))
+    {:ok, changes} = Hydronite.fetch_changes(MyApp.Repo)
+    {:ok, {order, changes}}
+  end)
+  ```
   """
   @spec fetch_changes(repo :: repo(), opts :: list(prefix_option())) ::
           {:ok, list(Change.t())} | {:error, :no_active_transaction}
@@ -270,8 +336,29 @@ defmodule Hydronite do
   @doc """
   Deletes root transactions already processed by every configured outbox.
 
-  Cascades to child transactions and captured changes via foreign keys.
-  Accepts the same options as `Hydronite.Query.outbox_done/1`.
+  Cascades to child transactions and captured changes via foreign keys. Accepts
+  the same options as `Hydronite.Query.outbox_done/1`.
+
+  > #### Warning: empty outboxes table {: .warning}
+  >
+  > If no rows exist in `<prefix>.outboxes`, every committed root transaction
+  > matching `:min_age` is treated as processed and deleted. Register your
+  > outboxes before running `purge/2`, or pass `:min_age`.
+
+  ## Options
+
+  - `:prefix` — PostgreSQL schema where Hydronite lives (defaults to `"hydronite"`).
+  - `:committed_only` — `true` (default) to avoid deleting transactions at or
+    above `pg_snapshot_xmin`. Pass `false` inside `Ecto.Adapters.SQL.Sandbox`
+    tests.
+  - `:min_age` — minimum age in seconds (`inserted_at <= now() - interval`)
+    required before deletion, or `nil` (default, no age floor).
+
+  ## Example
+
+  ```elixir
+  {:ok, deleted_count} = Hydronite.purge(MyApp.Repo, min_age: 30 * 86_400)
+  ```
   """
   @spec purge(repo :: repo(), opts :: list(Query.outbox_done_option())) ::
           {:ok, non_neg_integer()}
@@ -293,6 +380,57 @@ defmodule Hydronite do
   `process_fun` returns `:halt` or `{:halt, opts}` (`{:halt, outbox}`). Pass
   `tree: true` to load each root's full nested tree (`Hydronite.Query.tree/2`
   + `Hydronite.Query.nest/1`) while preserving `(xact_id, id)` order.
+
+  ## Options
+
+  - `:prefix` — PostgreSQL schema where Hydronite lives (defaults to `"hydronite"`).
+  - `:chunk` — number of transactions passed per `process_fun` call (defaults to `1`).
+  - `:tree` — `false` (default) for flat root transactions, or `true` to load each
+    root's full nested `children` tree and `changes`.
+  - `:filter` — optional 1-arity function transforming the `Hydronite.Query.outbox_queue/2`
+    query before execution.
+  - `:preload` — `true` (default) to preload direct `changes`, or `false`.
+  - `:limit` — batch size fetched per poll query (defaults to `100`).
+  - `:committed_only` — `true` (default) to filter `xact_id < pg_snapshot_xmin`,
+    or `false` inside `Ecto.Adapters.SQL.Sandbox` tests.
+  - `:min_age` — minimum age in seconds before a transaction is eligible for
+    processing, or `nil` (default).
+
+  ## Callback return values
+
+  `process_fun` receives `(chunk, memo)` and must return one of:
+
+  - `:cont` — advance the outbox watermark to the last transaction in `chunk`
+    and continue.
+  - `{:cont, opts}` — advance and optionally set `:memo` or override
+    `:last_transaction`.
+  - `:halt` — stop without advancing the watermark for the current `chunk`.
+  - `{:halt, opts}` — stop and optionally persist `:memo` and/or advance to
+    `:last_transaction` (useful on partial chunk failure).
+
+  ## Example
+
+  ```elixir
+  Hydronite.process(
+    MyApp.Repo,
+    :webhooks,
+    [chunk: 50, tree: true],
+    fn trees, memo ->
+      delivered = Map.get(memo, "delivered", 0)
+
+      case MyApp.Webhooks.send_batch(trees) do
+        :ok ->
+          {:cont, memo: %{"delivered" => delivered + length(trees)}}
+
+        {:partial_failure, last_ok_tx, _reason} ->
+          {:halt, last_transaction: last_ok_tx, memo: %{"delivered" => delivered}}
+
+        {:error, _reason} ->
+          :halt
+      end
+    end
+  )
+  ```
   """
   @spec process(
           repo :: repo(),
@@ -457,8 +595,30 @@ defmodule Hydronite do
   Overrides capture mode for the remainder of the current transaction or
   savepoint.
 
-  Use this in migrations or test setup when writes should bypass or force
-  capturing. Reverts automatically if the enclosing savepoint rolls back.
+  Use this in migrations, seeds, backfills, or intentional `TRUNCATE` blocks.
+  Reverts automatically if the enclosing transaction or savepoint rolls back.
+
+  ## Options
+
+  - `:to` — override behaviour (defaults to `:override`):
+    - `:override` — flips each table's configured trigger mode (`:capture`
+      tables become ignored; `:ignore` tables become captured).
+    - `:ignore` — disables capture and unblocks `TRUNCATE` on all covered
+      tables.
+    - `:capture` — forces capture on all covered tables (requires an active
+      `transact/3`).
+  - `:prefix` — PostgreSQL schema where Hydronite lives (defaults to `"hydronite"`).
+
+  ## Example
+
+  ```elixir
+  MyApp.Repo.transact(fn ->
+    Hydronite.override_mode(MyApp.Repo, to: :ignore)
+    MyApp.Repo.query!("TRUNCATE TABLE staging_imports RESTART IDENTITY")
+    MyApp.Seeds.load_initial_catalogue()
+    {:ok, :done}
+  end)
+  ```
   """
   @spec override_mode(repo :: repo(), opts :: list(override_option())) :: :ok
   def override_mode(repo, opts \\ []) when is_atom(repo) and is_list(opts) do
@@ -475,9 +635,26 @@ defmodule Hydronite do
   Runs `fun` with change capture disabled, then restores the previous mode.
 
   Use this for test factories or internal maintenance writes that should not
-  require an audited transaction or pollute history. Pass `savepoint: true` to
-  isolate exceptions inside an enclosing transaction via a PostgreSQL savepoint
-  instead of inline `set_config` restoration.
+  require an audited transaction or pollute history.
+
+  ## Options
+
+  - `:prefix` — PostgreSQL schema where Hydronite lives (defaults to `"hydronite"`).
+  - `:savepoint` — `false` (default) restores the session setting inline; pass
+    `true` when running inside an outer transaction if `fun` may raise and be
+    rescued by the caller.
+
+  ## Example
+
+  ```elixir
+  defmodule MyApp.Factory do
+    def insert!(schema_or_changeset) do
+      Hydronite.without_capture(MyApp.Repo, fn ->
+        MyApp.Repo.insert!(schema_or_changeset)
+      end)
+    end
+  end
+  ```
   """
   @spec without_capture(
           repo :: repo(),
