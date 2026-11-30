@@ -53,7 +53,7 @@ You can also pass `prefix: "audit_log"` per call to override the configured defa
 
 ### Add a helper on your Repo
 
-Wrapping `Hydronite.transact/3` on your `Repo` gives your application a single entry point shaped like `Ecto.Repo.transact/2`:
+Wrapping `Hydronite.transact/3` on your `Repo` gives your application a single entry point shaped like `c:Ecto.Repo.transact/2`:
 
 ```elixir
 defmodule MyApp.Repo do
@@ -304,7 +304,7 @@ PostgreSQL fills `organisation_id` on both `transactions` and `changes` via `DEF
 
 ### Querying bespoke columns in Elixir
 
-`Hydronite.Transaction` and `Hydronite.Change` only declare Hydronite's own fields, so filter on bespoke columns with `Ecto.Query.fragment/1`—or define a thin host Ecto schema on `"transactions"` / `"changes"` with `@schema_prefix "hydronite"` if you want those columns hydrated onto structs:
+`Hydronite.Transaction` and `Hydronite.Change` only declare Hydronite's own fields, so filter on bespoke columns with `Ecto.Query.API.fragment/1`—or define a thin host Ecto schema on `"transactions"` / `"changes"` with `@schema_prefix "hydronite"` if you want those columns hydrated onto structs:
 
 ```elixir
 import Ecto.Query

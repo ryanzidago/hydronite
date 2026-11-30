@@ -29,7 +29,7 @@ defmodule Hydronite do
   Calls to `transact/3` nest arbitrarily: each nested call records its own
   metadata, links to `parent_id` and `root_id`, and owns only the row changes
   written while it is active. By default (`savepoint: false`), nested calls
-  reuse the enclosing transaction through `Ecto.Repo.transact/2`, allocating
+  reuse the enclosing transaction through `c:Ecto.Repo.transact/2`, allocating
   zero PostgreSQL subtransaction IDs so deep call stacks and batch loops never
   hit PostgreSQL's 64-slot `PGPROC_MAX_CACHED_SUBXIDS` overflow threshold. On
   `{:error, reason}`, the shared transaction enters rollback-only state so
@@ -140,7 +140,7 @@ defmodule Hydronite do
   @doc """
   Runs `fun_or_multi` inside an audited transaction on `repo`.
 
-  Matches `Ecto.Repo.transact/2`: pass either a 0-arity function returning
+  Matches `c:Ecto.Repo.transact/2`: pass either a 0-arity function returning
   `{:ok, result}` or `{:error, reason}`, or an `%Ecto.Multi{}` struct. When
   called inside an existing audited or plain Ecto transaction, nested calls
   reuse the outer transaction by default (`savepoint: false`, allocating zero

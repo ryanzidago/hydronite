@@ -5,6 +5,7 @@ defmodule Hydronite.MixProject do
   def project do
     [
       app: :hydronite,
+      name: "Hydronite",
       version: "0.1.0",
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -14,7 +15,9 @@ defmodule Hydronite.MixProject do
       deps: deps(),
       cli: cli(),
       dialyzer: dialyzer(),
-      ex_fuzz: ex_fuzz(Mix.env())
+      ex_fuzz: ex_fuzz(Mix.env()),
+      source_url: "https://github.com/ryanzidago/hydronite",
+      docs: docs()
     ]
   end
 
@@ -76,7 +79,16 @@ defmodule Hydronite.MixProject do
        ref: "41fe7797f8eeb7d8711da19176f79db1c4f418bf",
        only: [:dev, :test],
        runtime: false},
-      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "main",
+      extras: ["README.md", "LICENSE", "NOTICE"]
     ]
   end
 

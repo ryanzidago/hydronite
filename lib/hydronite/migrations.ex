@@ -25,7 +25,7 @@ defmodule Hydronite.Migrations do
   joining back to `transactions`.
 
   `Hydronite.Transaction` and `Hydronite.Change` only declare Hydronite's own
-  fields, so filter bespoke columns with `Ecto.Query.fragment/1` or map them
+  fields, so filter bespoke columns with `Ecto.Query.API.fragment/1` or map them
   with a host-defined Ecto schema using `@schema_prefix`.
 
   Hydronite reserves unprefixed generic column names for future releases.
